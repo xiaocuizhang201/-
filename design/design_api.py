@@ -1,0 +1,187 @@
+"""仪表盘「设计图纸」「效果图」的后端：server.py 只转发，逻辑都在这里和 design_engine.py。
+
+/design-parse   拖入 CAD + 航拍图 -> 建筑清单（自动勾好建议装的屋面）+ 总图预览
+/design-make    勾好的屋面 -> 排布 + A3 图纸 PDF；选了客户就存进 <客户>\\05-方案 并写回项目卡
+/design-quads   效果图第一步：在航拍图上自动找屋面，给出绿框
+/design-render  绿框确认后 -> 效果图 + 前后对比
+/design-file    读本次任务里的图片 / PDF
+"""
+import base64, json, math, os, pickle, re, shutil, time
+
+import design_engine as de
+
+ALLOWED = (".dwg", ".dxf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+
+
+def _save(d, name, obj):
+    with open(os.path.join(d, name), "wb") as f:
+        pickle.dump(obj, f)
+
+
+def _load(d, name):
+    with open(os.path.join(d, name), "rb") as f:
+        return pickle.load(f)
+
+
+def _card(card_path):
+    if not card_path:
+        return None
+    try:
+        return json.load(open(card_path, encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _v(card, g, k):
+    x = ((card or {}).get(g) or {}).get(k)
+    return x.get("v") if isinstance(x, dict) else x
+
+
+def parse(req, card_path=None):
+    files = req.get("files") or []
+    if not files:
+        raise ValueError("请把 CAD（DWG/DXF）拖进来，航拍图可以一起拖")
+    jid, d = de.new_job()
+    cad = photo = None
+    for f in files:
+        name = os.path.basename(f.get("name") or "file")
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in ALLOWED:
+            continue
+        safe = re.sub(r"[^\w.\-\u4e00-\u9fff]+", "_", name)
+        p = os.path.join(d, safe)
+        with open(p, "wb") as fh:
+            fh.write(base64.b64decode(f["b64"]))
+        if ext in (".dwg", ".dxf") and not cad:
+            cad = p
+        elif ext not in (".dwg", ".dxf") and not photo:
+            from PIL import Image
+            im = Image.open(p).convert("RGB")
+            photo = os.path.join(d, "photo.png"); im.save(photo)
+    if not cad:
+        raise ValueError("没收到 CAD 文件（.dwg 或 .dxf）")
+    dxf = de.to_dxf(cad)
+    polys, texts = de.read_geometry(dxf)
+    bl = de.buildings(polys, texts)
+    if not bl:
+        raise ValueError("CAD 里没找到建筑轮廓（闭合的建筑外框线）。请确认是总平面图。")
+    north = de.north_angle(polys, texts)
+    card = _card(card_path)
+    ll = re.findall(r"-?\d+\.\d+", str(_v(card, "customer", "lat_lon") or ""))
+    hint = (float(ll[0]), float(ll[1])) if len(ll) >= 2 else None
+    addr = str(_v(card, "customer", "address") or "") + " " + " ".join(s for L, s, x, y in texts if len(s) < 60)
+    g = de.georef(bl[0]["cx"], bl[0]["cy"], hint, addr)
+    lat, lon, how = (g[0], g[1], g[3]) if g else (hint[0], hint[1], "项目卡坐标") if hint else (None, None, "")
+    _save(d, "geo.pkl", {"polys": polys, "texts": texts, "bldgs": bl, "north": north, "cad_name": os.path.basename(cad),
+                         "photo": photo, "lat": lat, "lon": lon})
+    de.site_preview(polys, bl, os.path.join(d, "site.png"))
+    name = _v(card, "customer", "name") or ""
+    return {"job": jid, "photo": bool(photo), "lat": lat, "lon": lon, "latlon_how": how, "north_found": north != 90.0,
+            "client": name, "address": _v(card, "customer", "address") or "",
+            "buildings": [{k: b[k] for k in ("id", "name", "L", "W", "area", "suggest")} for b in bl[:30]]}
+
+
+def make(req, card_path=None):
+    d = de.job_dir(req.get("job"))
+    G = _load(d, "geo.pkl")
+    picks = [p for p in req.get("picks") or [] if p.get("on", True)]
+    if not picks:
+        raise ValueError("至少勾一个屋面")
+    res = de.design(G["bldgs"], picks)
+    if not res["roofs"]:
+        raise ValueError("勾的屋面太小，排不下一整串组件")
+    i = req.get("info") or {}
+    lat = i.get("lat") if i.get("lat") not in (None, "") else G["lat"]
+    lon = i.get("lon") if i.get("lon") not in (None, "") else G["lon"]
+    lat = float(lat) if lat not in (None, "") else None
+    lon = float(lon) if lon not in (None, "") else None
+    info = {"client": i.get("client") or "", "address": i.get("address") or "", "drawn_by": i.get("drawn_by") or "",
+            "drawing_no": i.get("drawing_no") or "", "date": time.strftime("%d/%m/%Y"), "lat": lat, "lon": lon,
+            "cad_name": G["cad_name"], "north": G["north"]}
+    pdf = os.path.join(d, "layout.pdf")
+    de.draw_sheet(pdf, G["polys"], G["bldgs"], res, info, G.get("photo"))
+    de.pdf_to_png(pdf, os.path.join(d, "layout.png"), 110)
+    _save(d, "design.pkl", {"res": res, "info": info})
+    payload = de.pvsim_payload(G["bldgs"], res, lat, lon, G["north"])
+    saved = None
+    if card_path:
+        saved = _to_client(card_path, pdf, f"初步排布图-{res['kwp']:.0f}kWp", ".pdf")
+        _writeback(card_path, res, saved)
+    return {"ok": True, "kwp": res["kwp"], "n_modules": res["n_modules"], "strings": res["strings"], "kwac": res["kwac"],
+            "dcac": res["dcac"], "inverters": res["inverters"],
+            "roofs": [{"tag": r["tag"], "name": r["name"], "L": r["L"], "W": r["W"], "n": len(r["mods"]), "kwp": r["kwp"],
+                       "inv": [f"{x[0]}（{x[2]} 串）" for x in r["inv"]]} for r in res["roofs"]],
+            "pvsim": payload, "saved": saved, "png": os.path.exists(os.path.join(d, "layout.png"))}
+
+
+def quads(req):
+    d = de.job_dir(req.get("job"))
+    G = _load(d, "geo.pkl")
+    if not G.get("photo"):
+        raise ValueError("这次没有航拍图。请回到第一步把航拍图一起拖进来。")
+    D = _load(d, "design.pkl")
+    from PIL import Image
+    w, h = Image.open(G["photo"]).size
+    q = de.guess_quads(G["photo"], D["res"]["roofs"])
+    return {"w": w, "h": h, "roofs": [{"tag": r["tag"], "name": r["name"], "L": r["L"], "W": r["W"], "quad": qq}
+                                      for r, qq in zip(D["res"]["roofs"], q)]}
+
+
+def render(req, card_path=None):
+    d = de.job_dir(req.get("job"))
+    G = _load(d, "geo.pkl")
+    D = _load(d, "design.pkl")
+    qs = req.get("quads") or []
+    roofs = D["res"]["roofs"]
+    if len(qs) != len(roofs):
+        raise ValueError("绿框数量和屋面数量对不上，请刷新重来")
+    info = dict(D["info"]); info["inverters"] = D["res"]["inverters"]; info["n_modules"] = D["res"]["n_modules"]
+    out, pair = de.render(G["photo"], roofs, qs, os.path.join(d, "render.png"), info, D["res"]["kwp"])
+    saved = None
+    if card_path:
+        saved = [_to_client(card_path, out, f"效果图-{D['res']['kwp']:.0f}kWp", ".png"),
+                 _to_client(card_path, pair, f"效果图前后对比-{D['res']['kwp']:.0f}kWp", ".png")]
+        c = json.load(open(card_path, encoding="utf-8"))
+        c.setdefault("design", {})["render"] = saved[0]
+        json.dump(c, open(card_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    return {"ok": True, "saved": saved}
+
+
+def file_path(jid, name):
+    d = de.job_dir(jid)
+    if name not in ("site.png", "layout.png", "layout.pdf", "render.png", "render_前后对比.png", "photo.png"):
+        raise ValueError("文件名不对")
+    p = os.path.join(d, name)
+    if not os.path.exists(p):
+        raise ValueError("文件还没生成")
+    return p
+
+
+def _to_client(card_path, src, stem, ext):
+    folder = os.path.dirname(card_path)
+    sub = next((os.path.join(folder, n) for n in os.listdir(folder) if n.startswith("05") and os.path.isdir(os.path.join(folder, n))),
+               os.path.join(folder, "05-方案"))
+    os.makedirs(sub, exist_ok=True)
+    dst = os.path.join(sub, f"{stem}-{time.strftime('%Y%m%d')}{ext}")
+    k = 2
+    while os.path.exists(dst):
+        dst = os.path.join(sub, f"{stem}-{time.strftime('%Y%m%d')}-{k}{ext}"); k += 1
+    shutil.copy2(src, dst)
+    return dst
+
+
+def _writeback(card_path, res, pdf):
+    """只写 design 快照 + site.roof_kwp_max（屋面可装）；plan.pv_kwp 留给发电模拟写回。旧值留 *_prev。"""
+    c = json.load(open(card_path, encoding="utf-8"))
+    today = time.strftime("%Y-%m-%d")
+    note = f"设计图纸 {today}｜{res['n_modules']} 块 {de.MODULE['name']}｜" + "、".join(f"{r['name']} {r['L']:.1f}×{r['W']:.1f} m" for r in res["roofs"])
+    site = c.setdefault("site", {})
+    old = site.get("roof_kwp_max")
+    if isinstance(old, dict) and old.get("v") not in (None, "") and old.get("src") not in ("design", "tbc", "assume", "calc"):
+        site["roof_kwp_max_prev"] = old
+    site["roof_kwp_max"] = {"v": res["kwp"], "src": "design", "unit": "kWp", "note": note}
+    c["design"] = {"date": today, "kwp": res["kwp"], "n_modules": res["n_modules"], "module": de.MODULE["name"],
+                   "inverters": [f"{v}× {k}" for k, v in res["inverters"].items()], "kwac": res["kwac"], "dcac": res["dcac"],
+                   "roofs": [{"name": r["name"], "L": r["L"], "W": r["W"], "n": len(r["mods"]), "kwp": r["kwp"]} for r in res["roofs"]],
+                   "pdf": pdf, "render": (c.get("design") or {}).get("render")}
+    json.dump(c, open(card_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
