@@ -1,6 +1,7 @@
 """设计图纸 / 效果图引擎（仪表盘「设计图纸」「效果图」两个按钮用）。
 
 流程：CAD(DWG/DXF) -> 建筑轮廓 + 自动量长宽 -> 选屋面 -> 排布 + 组串/逆变器 -> Antares 版式 A3 PDF
+      没有 CAD：航拍图上框屋面 + 至少一个屋面的实测长度 -> 透视校正（单应矩阵）量出其余屋面 -> 同样排布出图，底图用校正后的航拍图
       航拍图 + 每个屋面四个角 -> 逐块组件透视贴图 -> 效果图 PNG + 改造前后对比
 
 排布规则（antares-bd-kit）：JA JAM66D46-730/LB 竖排；每串 18 块；周边退让 2 m；屋脊两侧各 1 m；
@@ -463,8 +464,9 @@ def _cjk_font():
     return None
 
 
-def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None):
-    """Antares PRELIMINARY LAYOUT 版式（A3 横向）。info: client, address, project_no, drawn_by, latlon, date。"""
+def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None, base=None):
+    """Antares PRELIMINARY LAYOUT 版式（A3 横向）。info: client, address, project_no, drawn_by, latlon, date, src(cad/photo)。
+    base = (校正后的航拍图路径, (x0, y0, x1, y1) 米)：有就当主图底图（没有 CAD 时）。"""
     from reportlab.pdfgen import canvas
     from reportlab.lib.units import mm
     from reportlab.lib.colors import HexColor, white, black
@@ -541,6 +543,15 @@ def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None):
     rect(VX0, VY0, VW, VH, lw=0.4, fill=HexColor("#F4F4F2"))
     c.saveState()
     pth = c.beginPath(); pth.rect(P(VX0), P(VY0), P(VW), P(VH)); c.clipPath(pth, stroke=0, fill=0)
+    if base and os.path.exists(base[0]):
+        bx0, by0, bx1, by1 = base[1]
+        c.saveState()
+        # 和 tp 一致：屏幕 = 中心 + SC * R·(w - R⁻¹·c0)
+        c.translate(P(VX0 + VW / 2), P(VY0 + VH / 2 + 4)); c.scale(mm * SC, mm * SC); c.rotate(math.degrees(th))
+        c.translate(-(cx0 * ct + cy0 * st_), -(-cx0 * st_ + cy0 * ct))
+        c.drawImage(base[0], bx0, by0, bx1 - bx0, by1 - by0)
+        c.restoreState()
+        c.saveState(); c.setFillColor(white); c.setFillAlpha(0.12); c.rect(P(VX0), P(VY0), P(VW), P(VH), stroke=0, fill=1); c.restoreState()
     c.setLineWidth(0.18)
     for L, closed, p in polys:
         q = [tp(*a) for a in p]
@@ -569,7 +580,8 @@ def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None):
         b = by[r["id"]]; f = roof_frame(b)
         L_, W_ = r["L"], r["W"]
         quad = lambda u0, v0, u1, v1: [tp(*f(u, v)) for u, v in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))]
-        poly(quad(0, 0, L_, W_), fill=HexColor("#DADADA"))
+        if not base:
+            poly(quad(0, 0, L_, W_), fill=HexColor("#DADADA"))
         poly(quad(0, 0, L_, W_), stroke=GREEN, lw=1.0)
         if r["ridge"] == "long":
             a, b2 = tp(*f(0, W_ / 2)), tp(*f(L_, W_ / 2)); line(*a, *b2, HexColor("#555555"), 0.35, (4, 1.5, 1, 1.5))
@@ -601,13 +613,18 @@ def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None):
             ty = y0 - 4.5
         else:
             ty = y1 + 6
-        text(x0, ty, f"ROOF {r['tag']} - {r['name'][:30].upper()} : {len(r['mods'])} PCS / {r['kwp']:.2f} kWp", 1.8, "Helvetica-Bold")
+        t1 = f"ROOF {r['tag']} - {r['name'][:30].upper()} : {len(r['mods'])} PCS / {r['kwp']:.2f} kWp"
+        if base:   # 照片底图上：标签垫白底，不然看不清
+            rect(x0 - 1, ty - 3.8, stringWidth(t1, fnt(t1, "Helvetica-Bold"), 1.8 * mm) / mm + 2, 6.2, stroke=None, fill=white)
+        text(x0, ty, t1, 1.8, "Helvetica-Bold")
         text(x0, ty - 2.6, f"{r['L']:.1f} m x {r['W']:.1f} m ({ {'long': 'duo-pitch, ridge along long side', 'short': 'duo-pitch, ridge along short side'}.get(r['ridge'], 'flat / mono-pitch')})", 1.5)
         cx = (x0 + x1) / 2; cy = (y0 + y1) / 2
         text(cx, cy, f"ROOF {r['tag']}", 3.0, "Helvetica-Bold", white, "c")
     text(VX0 + VW / 2, 16, "SITE PLAN LAYOUT", 2.6, "Helvetica-Bold", anchor="c")
     line(VX0 + VW / 2 - 23, 15.2, VX0 + VW / 2 + 23, 15.2, black, 0.5)
-    text(VX0 + VW / 2, 11.5, f"SCALE : 1:{scale} (A3)   |   BASE: CLIENT CAD {info.get('cad_name', '')}", 1.5, anchor="c")
+    photo_src = info.get("src") == "photo"
+    base_txt = "AERIAL PHOTO, PERSPECTIVE-RECTIFIED (APPROX.)" if photo_src else f"CLIENT CAD {info.get('cad_name', '')}"
+    text(VX0 + VW / 2, 11.5, f"SCALE : 1:{scale} (A3)   |   BASE: {base_txt}", 1.5, anchor="c")
 
     # ---- 指北针（CAD 上方为北）
     def north(x, y, r, ang_cw):
@@ -685,7 +702,7 @@ def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None):
              ("NO OF STRING", f"{res['strings']} NOS"), ("CONFIGURATION PER STRING", f"{STRING} MODULE PER STRING"),
              ("INVERTER BRAND", "SUNGROW"), ("INVERTER MODEL", inv_txt),
              ("TOTAL INVERTER AC CAPACITY", f"{res['kwac']} kWac"), ("DC/AC RATIO", f"{res['dcac']}")]
-    rowsT += [(f"ROOF {r['tag']} (CAD)", f"{r['name'][:22].upper()} : {r['L']:.1f} m x {r['W']:.1f} m") for r in roofs[:4]]
+    rowsT += [(f"ROOF {r['tag']} ({'PHOTO' if photo_src else 'CAD'})", f"{r['name'][:22].upper()} : {r['L']:.1f} m x {r['W']:.1f} m") for r in roofs[:4]]
     y = TY
     rect(TX, y - rh, TW, rh); text(TX + TW / 2, y - rh + 1.0, "SITE INFORMATION", 1.7, anchor="c"); y -= rh
     for k, v in rowsT:
@@ -723,7 +740,8 @@ def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None):
     yy = ly - 1.5; hline(yy); hdr(yy, "GENERAL NOTES :")
     dims = "; ".join(f"Roof {r['tag']} {r['L']:.1f} m x {r['W']:.1f} m" for r in roofs)
     notes = ["This layout is a preliminary design for proposal purposes only. It is subject to revision following a detailed site survey and confirmation of the site location, lot boundaries and setbacks.",
-             f"Roof dimensions are taken from client CAD ({dims}). Roof obstructions (vents, skylights, equipment) are not yet surveyed.",
+             (f"Roof dimensions are measured from aerial photo / map ({dims}), approx. +/-1 m, to be verified on site. " if photo_src else
+              f"Roof dimensions are taken from client CAD ({dims}). ") + "Roof obstructions (vents, skylights, equipment) are not yet surveyed.",
              "The inverter placement and PVMSB / tapping point location are assumed for the purpose of estimating cable lengths.",
              "Setbacks: 2 m roof edge, 1 m each side of ridge, 1.2 m walkway every 36 columns, 0.6 m maintenance path every 6 rows.",
              "Roof type, structure, material, condition and load-bearing capacity have not been verified. A structural assessment by a registered Professional Engineer (PE) may be required before installation.",
@@ -846,7 +864,7 @@ def red_mask(img):
     return cv2.dilate(cv2.bitwise_or(mask, seed), np.ones((3, 3), np.uint8), iterations=1)
 
 
-def guess_quads(photo, roofs):
+def guess_quads(photo, roofs, fill=True):
     """在航拍图里找屋顶当初始绿框：多个亮度阈值下找“亮、灰、接近四边形”的大块（彩钢瓦屋面的特征）。
     找不到的屋面放一个小框在图上方，让用户拖。返回 [[x,y]*4]：后左、后右、前右、前左。"""
     import cv2
@@ -895,7 +913,7 @@ def guess_quads(photo, roofs):
     for k, i in enumerate(order):
         if k < len(picked):
             out.append((i, picked[k][1]))
-        else:
+        elif fill:
             cx, cy, w, h = W * (0.3 + 0.15 * k), H * 0.12, W * 0.12, H * 0.05
             out.append((i, [[cx - w, cy - h], [cx + w, cy - h], [cx + w, cy + h], [cx - w, cy + h]]))
     out.sort(key=lambda x: x[0])
@@ -999,3 +1017,103 @@ def render(photo, roofs, quads, out_png, info, kwp):
     pair_png = out_png[:-4] + "_前后对比.png"
     pair.save(pair_png)
     return out_png, pair_png
+
+
+# ------------------------------------------------------------------ 只有航拍图 ----
+def _edges(q):
+    """四边形 q0..q3（q0->q1 = 长边）的平均长、宽。"""
+    return (math.dist(q[0], q[1]) + math.dist(q[2], q[3])) / 2, (math.dist(q[1], q[2]) + math.dist(q[3], q[0])) / 2
+
+
+def guess_roofs(photo, n=3):
+    """没有 CAD 时的初始绿框：红框 / 亮灰色大四边形，最多 n 个，太小的（<最大的 1/4）不要。粗线（q0->q1）放在长边上。"""
+    try:
+        qs = guess_quads(photo, [{"L": 1, "W": 1}] * n, fill=False)
+    except Exception:
+        return []
+    area = lambda q: _area(q)
+    qs = [q for q in qs if area(q) > 0]
+    if qs:
+        big = max(area(q) for q in qs)
+        qs = [q for q in qs if area(q) >= big / 4]
+    out = []
+    for q in qs:
+        l, w = _edges(q)
+        out.append(q[1:] + q[:1] if w > l * 1.05 else q)
+    return out
+
+
+def photo_homography(roofs):
+    """roofs: [{"quad": 4 点像素（后左、后右、前右、前左）, "L": 米或 None, "W": 米或 None}]。
+    取第一个长宽都填了的屋面当基准（只填了一个就按照片上的长宽比估另一个，正上方拍的才准），
+    求 照片像素 -> 地面米（y 朝上，基准屋面前左角为原点）的单应矩阵。返回 (H, 基准序号, L, W)。"""
+    import cv2
+    ref = next((r for r in roofs if r.get("L") and r.get("W")), None)
+    if ref:
+        L, W = float(ref["L"]), float(ref["W"])
+    else:
+        ref = next((r for r in roofs if r.get("L") or r.get("W")), None)
+        if not ref:
+            raise ValueError("至少填一个屋面的长度（谷歌地图右键「测量距离」，或问业主要尺寸）")
+        pl, pw = _edges(ref["quad"])
+        L, W = (float(ref["L"]), float(ref["L"]) * pw / pl) if ref.get("L") else (float(ref["W"]) * pl / pw, float(ref["W"]))
+    q = ref["quad"]
+    H = cv2.getPerspectiveTransform(np.float32([q[3], q[2], q[1], q[0]]), np.float32([(0, 0), (L, 0), (L, W), (0, W)]))
+    return H, roofs.index(ref), L, W
+
+
+def px2m(H, pts):
+    import cv2
+    return cv2.perspectiveTransform(np.float64(pts).reshape(-1, 1, 2), np.float64(H)).reshape(-1, 2)
+
+
+def photo_buildings(roofs, H, ref_i, refL, refW):
+    """把框好的屋面换成和 CAD 建筑一样的结构（cx, cy, angle, L, W, pts 都是米），另带 quad（像素，q0->q1 = 长边）。
+    填了的尺寸优先；没填的按透视算。"""
+    out = []
+    for i, r in enumerate(roofs):
+        q = [[float(x), float(y)] for x, y in r["quad"]]
+        w = px2m(H, q)
+        eL, eW = _edges(w)
+        L = float(r.get("L") or (refL if i == ref_i else eL))
+        W = float(r.get("W") or (refW if i == ref_i else eW))
+        if W > L:   # 让 q0->q1 永远是长边
+            q = q[1:] + q[:1]; w = np.roll(w, -1, axis=0); L, W = W, L
+        eu = (w[2] - w[3]) + (w[1] - w[0])
+        ang = math.degrees(math.atan2(eu[1], eu[0])) % 360
+        cx, cy = w.mean(0)
+        ridge = r.get("ridge") if r.get("ridge") in ("long", "short", "flat") else "long"
+        out.append({"id": i + 1, "name": (r.get("name") or "").strip()[:40], "L": round(L, 2), "W": round(W, 2), "angle": ang,
+                    "cx": float(cx), "cy": float(cy), "area": round(L * W, 1), "layer": "PHOTO", "pts": [tuple(map(float, p)) for p in w],
+                    "suggest": True, "future": False, "quad": q, "ridge": ridge})
+    return out
+
+
+def photo_north(H, quad, up="N"):
+    """照片正上方是哪个方向 -> 米坐标里正北的数学角。谷歌卫星截图都是北朝上。"""
+    vec = {"N": (0, -1), "E": (-1, 0), "S": (0, 1), "W": (1, 0)}.get(up, (0, -1))
+    cx, cy = np.mean(np.float64(quad), 0)
+    a, b = px2m(H, [(cx, cy), (cx + vec[0] * 30, cy + vec[1] * 30)])
+    return math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+
+
+def ortho_base(photo, H, bldgs, out_jpg, margin=25.0, max_px=3500):
+    """按单应矩阵把航拍图校正成正射底图（米坐标），范围 = 所有屋面外扩 margin 米。返回 (路径, (x0, y0, x1, y1))。"""
+    import cv2
+    pts = np.float64([p for b in bldgs for p in b["pts"]])
+    x0, y0 = pts.min(0) - margin
+    x1, y1 = pts.max(0) + margin
+    k = min(12.0, max_px / max(x1 - x0, y1 - y0))
+    Wo, Ho = int((x1 - x0) * k), int((y1 - y0) * k)
+    M = np.array([[k, 0, -x0 * k], [0, -k, y1 * k], [0, 0, 1]]) @ np.float64(H)
+    img = cv2.imread(photo)
+    red = red_mask(img)
+    if red.any():
+        img = cv2.inpaint(img, red, 4, cv2.INPAINT_TELEA)
+    out = cv2.warpPerspective(img, M, (Wo, Ho), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(242, 244, 244))
+    Mi = np.linalg.inv(M)   # 斜拍图地平线以外的点会映射到镜头背后（分母 <= 0）：涂成底色
+    yy, xx = np.mgrid[0:Ho, 0:Wo]
+    den = Mi[2, 0] * xx + Mi[2, 1] * yy + Mi[2, 2]
+    out[den <= 0] = (242, 244, 244)
+    cv2.imwrite(out_jpg, out, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    return out_jpg, (float(x0), float(y0), float(x1), float(y1))

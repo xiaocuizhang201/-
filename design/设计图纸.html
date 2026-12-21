@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>设计图纸 / 效果图</title>
 <style>
-/* 设计图纸 / 效果图：拖入 CAD + 航拍图 → 勾屋面 → 出 Antares 初步排布图 PDF → 绿框对准屋顶 → 出效果图。
+/* 设计图纸 / 效果图：拖入 CAD + 航拍图（或只拖航拍图：框屋面 + 填尺寸）→ 勾屋面 → 出 Antares 初步排布图 PDF → 绿框对准屋顶 → 出效果图。
    后端：design_api.py / design_engine.py。黄底 = 你确认；绿框 = 系统建议。 */
 :root{--navy:#13294b;--paper:#eef2f6;--panel:#fff;--rule:#d5dde8;--ink:#13294b;--ink2:#3d4f6a;--muted:#6b7a90;
   --red:#d9412b;--teal:#0b8f86;--tealbg:#e3f4f2;--amber:#f2b134;--manbg:#fff6d1;--manbd:#e9c95a;
@@ -43,12 +43,14 @@ tr.sug td{background:#f2fbf6}
 .kpi b{display:block;font:700 20px var(--num)}.kpi span{font-size:12px;color:var(--muted)}
 .prev{width:100%;border:1px solid var(--rule);border-radius:6px}
 .stage{position:relative;user-select:none;touch-action:none}
-.stage canvas{width:100%;display:block;border-radius:6px;cursor:crosshair}
+.stage canvas{max-width:100%;max-height:80vh;width:auto;height:auto;margin:0 auto;display:block;border-radius:6px;cursor:crosshair}
 .mag{position:absolute;width:150px;height:150px;border-radius:50%;border:3px solid #fff;box-shadow:0 2px 10px rgba(0,0,0,.4);pointer-events:none;overflow:hidden}
 .rlist{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
 .rlist div{border:1px solid var(--rule);border-radius:6px;padding:6px 10px;background:#fafcff;font-size:13px}
 .rlist button{font:inherit;font-size:12px;margin-left:6px;padding:2px 8px;border-radius:4px;border:1px solid var(--rule);background:#fff;cursor:pointer}
 .out img{width:100%;border:1px solid var(--rule);border-radius:6px;margin-top:8px}
+input.n{width:76px;text-align:right}input.n::placeholder{color:#9a8a4a}
+#ptb button{font:inherit;font-size:12px;padding:2px 8px;border-radius:4px;border:1px solid var(--rule);background:#fff;cursor:pointer}
 </style>
 </head>
 <body>
@@ -65,14 +67,24 @@ tr.sug td{background:#f2fbf6}
 <!-- 第 1 步：拖文件 -->
 <div class="card" id="s1">
   <h2><span class="n">1</span>把客户的 CAD 和航拍图拖进来</h2>
-  <div class="drop" id="drop"><b>拖到这里</b>（或点这里选文件）<br><span class="hint">CAD 总平面图：.dwg 或 .dxf　｜　航拍图：.jpg / .png（出效果图要用，可以一起拖）</span></div>
+  <div class="drop" id="drop"><b>拖到这里</b>（或点这里选文件）<br><span class="hint">CAD 总平面图：.dwg 或 .dxf　｜　航拍图：.jpg / .png（出效果图要用，可以一起拖）<br>没有 CAD 也行：只拖航拍图或谷歌卫星截图，在图上框屋面、填一个尺寸就能出图</span></div>
   <input type="file" id="file" multiple hidden accept=".dwg,.dxf,.jpg,.jpeg,.png,.webp">
   <div class="files" id="files"></div>
 </div>
 
 <!-- 第 2 步：勾屋面 -->
 <div class="card" id="s2" hidden>
-  <h2><span class="n">2</span>确认要装光伏的屋面</h2>
+  <h2><span class="n">2</span><span id="s2h">确认要装光伏的屋面</span></h2>
+  <div id="pmode" hidden>
+    <div class="hint">① 绿框对准要装的屋面（拖四个角，有放大镜），<b>粗线 = 长边</b>；没框到的点「+ 加一个屋面」，不装的点「删」。</div>
+    <div class="hint" style="margin-bottom:8px">② <b>至少填一个屋面的长和宽</b>（谷歌地图右键 →「测量距离」，或业主给的尺寸）。其他屋面系统按透视自动算（表里的灰字），斜拍的照片误差大，能量就自己填。</div>
+    <div id="pstage"></div>
+    <div style="margin:10px 0"><button class="btn sec" id="addRoof">+ 加一个屋面</button></div>
+    <table><thead><tr><th>屋面</th><th>名称</th><th>长 (m)</th><th>宽 (m)</th><th>屋脊</th><th></th></tr></thead><tbody id="ptb"></tbody></table>
+    <div style="margin-top:8px"><label class="f" style="display:inline">照片正上方是 </label><select id="up"><option value="N">北（谷歌卫星截图都是）</option><option value="E">东</option><option value="S">南</option><option value="W">西</option></select>
+      <span class="hint">无人机照片不确定就看影子：马来西亚中午影子很短，下午影子朝东</span></div>
+  </div>
+  <div id="cmode">
   <div class="hint" style="margin-bottom:8px">系统已经从 CAD 里量好每栋楼的长宽，<b style="color:var(--teal)">绿色的是建议装的</b>（已勾好）。一般直接点下面的「生成设计图纸」就行。</div>
   <div class="bl">
     <div><img id="site" alt="总图"></div>
@@ -80,6 +92,7 @@ tr.sug td{background:#f2fbf6}
       <table><thead><tr><th></th><th>#</th><th>建筑</th><th>长 × 宽 (m)</th><th>屋脊</th></tr></thead><tbody id="tb"></tbody></table>
       <div class="hint" style="margin-top:6px">屋脊：看航拍图，屋顶中间那条线顺着长边就选「沿长边」，顺着短边就选「沿短边」，平的选「平屋面」。不确定就不用改。</div>
     </div>
+  </div>
   </div>
   <div class="g2" style="margin-top:14px">
     <div><label class="f">客户名称</label><input type="text" id="client"></div>
@@ -127,7 +140,7 @@ tr.sug td{background:#f2fbf6}
 const $ = id => document.getElementById(id);
 const CARD = new URLSearchParams(location.search).get("card");
 let TAB = new URLSearchParams(location.search).get("tab") === "render" ? 2 : 1;
-let JOB = null, HASPHOTO = false, B = [], PV = null, Q = null, IMG = null;
+let JOB = null, HASPHOTO = false, B = [], PV = null, Q = null, IMG = null, MODE = "cad", MKQ = null;
 const busy = s => $("busy").textContent = s;
 const q = (u) => u + (CARD ? (u.includes("?") ? "&" : "?") + "p=" + encodeURIComponent(CARD) : "");
 const post = async (u, body) => { const r = await fetch(q(u), {method: "POST", body: JSON.stringify(body)}); const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.status); return j; };
@@ -139,7 +152,7 @@ function setTab(t) {
   if (t === 2 && JOB && $("s3").hidden === false) startRender();
 }
 $("t1").onclick = () => { setTab(1); $("s1").scrollIntoView({behavior: "smooth"}); };
-$("t2").onclick = () => { setTab(2); if (!JOB) { $("files").innerHTML = '<span class="hint">出效果图也是先拖 CAD 和航拍图：拖进来后系统自动选屋面、出图，然后直接到绿框这一步。</span>'; } };
+$("t2").onclick = () => { setTab(2); if (!JOB) { $("files").innerHTML = '<span class="hint">出效果图也是先拖 CAD 和航拍图（或只拖航拍图）：先出图纸，再出效果图，两边块数一致。</span>'; } };
 setTab(TAB);
 
 /* ---------- 第 1 步 */
@@ -152,18 +165,22 @@ $("file").onchange = e => take([...e.target.files]);
 async function take(fs) {
   if (!fs.length) return;
   const cad = fs.find(f => /\.(dwg|dxf)$/i.test(f.name)), pho = fs.find(f => /\.(jpe?g|png|webp)$/i.test(f.name));
-  $("files").innerHTML = `${cad ? "✓ CAD：" + cad.name : '<span class="warn">还缺 CAD（.dwg / .dxf）</span>'}　${pho ? "✓ 航拍图：" + pho.name : '<span class="hint">没有航拍图（只能出图纸，出不了效果图）</span>'}`;
-  if (!cad) return;
-  busy("读取 CAD…（大图约半分钟）");
+  $("files").innerHTML = `${cad ? "✓ CAD：" + cad.name : pho ? '<span class="hint">没有 CAD：在航拍图上框屋面、填尺寸出图</span>' : '<span class="warn">请拖 CAD（.dwg / .dxf）或航拍图（.jpg / .png）</span>'}　${pho ? "✓ 航拍图：" + pho.name : '<span class="hint">没有航拍图（只能出图纸，出不了效果图）</span>'}`;
+  if (!cad && !pho) return;
+  busy(cad ? "读取 CAD…（大图约半分钟）" : "读取航拍图…");
   try {
     const files = await Promise.all([cad, pho].filter(Boolean).map(f => new Promise(r => { const fr = new FileReader(); fr.onload = () => r({name: f.name, b64: fr.result.split(",")[1]}); fr.readAsDataURL(f); })));
     const r = await post("/design-parse", {files});
-    JOB = r.job; HASPHOTO = r.photo; B = r.buildings;
-    $("site").src = fileUrl("site.png");
+    JOB = r.job; HASPHOTO = r.photo; B = r.buildings || []; MODE = r.mode || "cad"; MKQ = null;
     if (r.client) $("client").value = r.client;
     if (r.address) $("address").value = r.address;
     if (r.lat != null) { $("latlon").value = `${(+r.lat).toFixed(6)}, ${(+r.lon).toFixed(6)}`; $("llhow").textContent = "（" + r.latlon_how + "）"; }
-    else { $("llhow").innerHTML = '<span class="warn">（CAD 里没读到，请粘贴，图上会写 TBC）</span>'; $("latlon").oninput = () => { $("llhow").textContent = ""; }; }
+    else { $("llhow").innerHTML = `<span class="warn">（${MODE === "photo" ? "请粘贴" : "CAD 里没读到，请粘贴"}，图上会写 TBC）</span>`; $("latlon").oninput = () => { $("llhow").textContent = ""; }; }
+    $("pmode").hidden = MODE !== "photo"; $("cmode").hidden = MODE === "photo";
+    $("s2h").textContent = MODE === "photo" ? "在航拍图上框出要装的屋面，填尺寸" : "确认要装光伏的屋面";
+    if (MODE === "photo") { await setupPhoto(r); return; }
+    $("r1").insertBefore($("stage"), $("rend").parentNode);
+    $("site").src = fileUrl("site.png");
     $("tb").innerHTML = B.map(b => `<tr class="${b.suggest ? "sug" : ""}"><td><input type="checkbox" data-id="${b.id}" ${b.suggest ? "checked" : ""}></td><td>${b.id}</td><td>${b.name || "（无名）"}</td><td>${fmt(b.L, 1)} × ${fmt(b.W, 1)}</td>
       <td><select data-r="${b.id}"><option value="long">沿长边</option><option value="short">沿短边</option><option value="flat">平屋面</option></select></td></tr>`).join("");
     $("s2").hidden = false; $("s3").hidden = $("r1").hidden = $("r2").hidden = true;
@@ -176,13 +193,22 @@ async function take(fs) {
 /* ---------- 第 2 步 → 图纸 */
 $("make").onclick = doMake;
 async function doMake() {
-  const picks = [...document.querySelectorAll("#tb input[type=checkbox]")].filter(x => x.checked).map(x => ({id: +x.dataset.id, ridge: document.querySelector(`select[data-r="${x.dataset.id}"]`).value}));
-  if (!picks.length) return $("mkmsg").innerHTML = '<span class="warn">至少勾一个屋面</span>';
   const ll = $("latlon").value.match(/(-?\d+\.\d+)\s*[, ]\s*(-?\d+\.\d+)/);
+  const info = {client: $("client").value, address: $("address").value, drawn_by: $("drawn").value, drawing_no: $("dno").value, lat: ll ? +ll[1] : "", lon: ll ? +ll[2] : "", up: $("up").value};
+  let body;
+  if (MODE === "photo") {
+    if (!Q || !Q.roofs.length) return $("mkmsg").innerHTML = '<span class="warn">至少框一个屋面</span>';
+    if (!Q.roofs.some(r => r.L || r.W)) return $("mkmsg").innerHTML = '<span class="warn">至少填一个屋面的长度（谷歌地图右键 →「测量距离」）</span>';
+    body = {job: JOB, info, roofs: Q.roofs.map(r => ({quad: r.quad, L: r.L, W: r.W, name: r.name, ridge: r.ridge}))};
+  } else {
+    const picks = [...document.querySelectorAll("#tb input[type=checkbox]")].filter(x => x.checked).map(x => ({id: +x.dataset.id, ridge: document.querySelector(`select[data-r="${x.dataset.id}"]`).value}));
+    if (!picks.length) return $("mkmsg").innerHTML = '<span class="warn">至少勾一个屋面</span>';
+    body = {job: JOB, picks, info};
+  }
   busy("排布、出图…"); $("make").disabled = true;
   try {
-    const r = await post("/design-make", {job: JOB, picks, info: {client: $("client").value, address: $("address").value, drawn_by: $("drawn").value, drawing_no: $("dno").value, lat: ll ? +ll[1] : "", lon: ll ? +ll[2] : ""}});
-    PV = r.pvsim;
+    const r = await post("/design-make", body);
+    PV = r.pvsim; MKQ = r.quads;
     $("kpi").innerHTML = [["装机容量", fmt(r.kwp, 2) + " kWp"], ["组件", fmt(r.n_modules) + " 块"], ["组串", r.strings + " 串 × 18 块"], ["逆变器", Object.entries(r.inverters).map(([k, v]) => v + " 台 " + k).join(" + ")], ["交流容量", r.kwac + " kWac"], ["DC/AC", r.dcac]]
       .map(([a, b]) => `<div><span>${a}</span><b>${b}</b></div>`).join("");
     $("roofs").innerHTML = r.roofs.map(x => `屋面 ${x.tag}「${x.name}」${fmt(x.L, 1)} × ${fmt(x.W, 1)} m：${fmt(x.n)} 块，${fmt(x.kwp, 2)} kWp（${x.inv.join("、")}）`).join("<br>");
@@ -203,6 +229,13 @@ $("go2").onclick = () => setTab(2);
 /* ---------- 效果图：绿框 */
 async function startRender() {
   if (!HASPHOTO) { $("r1").hidden = false; $("stage").hidden = true; $("rend").hidden = true; $("rl").innerHTML = '<span class="warn">这次没拖航拍图。回到第 1 步，把 CAD 和航拍图一起拖进来。</span>'; return; }
+  if (MODE === "photo") {   // 绿框第 2 步已经框好，图纸和效果图用同一组框
+    $("r1").hidden = false; $("r2").hidden = true; $("stage").hidden = false; $("rend").hidden = false;
+    $("rl").innerHTML = '<span class="hint">屋面位置就用第 2 步框好的绿框（和图纸一一对应）。直接点「生成效果图」。要改框就回第 2 步改，再重新生成图纸。</span>';
+    $("r1").querySelectorAll(".hint").forEach((h, i) => { if (i < 2) h.hidden = true; });
+    $("pstage").appendChild($("stage")); $("r1").scrollIntoView({behavior: "smooth"}); return;
+  }
+  $("r1").querySelectorAll(".hint").forEach(h => h.hidden = false);
   $("stage").hidden = false; $("rend").hidden = false;
   busy("在航拍图上找屋顶…");
   try {
@@ -218,28 +251,28 @@ async function startRender() {
 function draw() {
   const cv = $("cv"), c = cv.getContext("2d"), s = Q.w / 900;
   c.drawImage(IMG, 0, 0);
-  Q.roofs.forEach(r => {
-    const p = r.quad;
+  Q.roofs.forEach((r, i) => {
+    const p = r.quad, tag = r.tag || String.fromCharCode(65 + i), Lv = r.L || r.eL, Wv = r.W || r.eW;
     c.fillStyle = "rgba(34,195,34,.15)"; c.strokeStyle = "#22c322"; c.lineWidth = 2 * s;
     c.beginPath(); p.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); c.closePath(); c.fill(); c.stroke();
     c.lineWidth = 5 * s; c.beginPath(); c.moveTo(...p[0]); c.lineTo(...p[1]); c.stroke();   // 粗线 = 长边
     const lab = (a, b, t) => { const x = (a[0] + b[0]) / 2, y = (a[1] + b[1]) / 2; c.font = `bold ${15 * s}px sans-serif`; c.textAlign = "center"; c.lineWidth = 3 * s; c.strokeStyle = "#000"; c.fillStyle = "#ffe14d"; c.strokeText(t, x, y - 6 * s); c.fillText(t, x, y - 6 * s); };
-    lab(p[0], p[1], fmt(r.L, 1) + " m"); lab(p[1], p[2], fmt(r.W, 1) + " m");
+    lab(p[0], p[1], Lv ? (r.L ? "" : "≈") + fmt(Lv, 1) + " m" : "长 ?"); lab(p[1], p[2], Wv ? (r.W ? "" : "≈") + fmt(Wv, 1) + " m" : "宽 ?");
     p.forEach(([x, y]) => { c.fillStyle = "#fff"; c.strokeStyle = "#22c322"; c.lineWidth = 2 * s; c.beginPath(); c.arc(x, y, 7 * s, 0, 7); c.fill(); c.stroke(); });
     const cx = p.reduce((a, q) => a + q[0], 0) / 4, cy = p.reduce((a, q) => a + q[1], 0) / 4;
     c.font = `bold ${22 * s}px sans-serif`; c.fillStyle = "#fff"; c.strokeStyle = "#000"; c.lineWidth = 3 * s; c.textAlign = "center";
-    c.strokeText("屋面 " + r.tag, cx, cy); c.fillText("屋面 " + r.tag, cx, cy);
+    c.strokeText("屋面 " + tag, cx, cy); c.fillText("屋面 " + tag, cx, cy);
   });
 }
 let DRAG = null;
-const pos = e => { const cv = $("cv"), b = cv.getBoundingClientRect(); return [(e.clientX - b.left) * cv.width / b.width, (e.clientY - b.top) * cv.height / b.height, e.clientX - b.left, e.clientY - b.top]; };
+const pos = e => { const cv = $("cv"), b = cv.getBoundingClientRect(), sb = $("stage").getBoundingClientRect(); return [(e.clientX - b.left) * cv.width / b.width, (e.clientY - b.top) * cv.height / b.height, e.clientX - sb.left, e.clientY - sb.top]; };
 $("cv").onpointerdown = e => {
   const [x, y] = pos(e), tol = 22 * Q.w / $("cv").getBoundingClientRect().width;
   let best = null;
   Q.roofs.forEach((r, i) => r.quad.forEach((p, j) => { const d = Math.hypot(p[0] - x, p[1] - y); if (d < tol && (!best || d < best[2])) best = [i, j, d]; }));
   if (best) { DRAG = best; $("cv").setPointerCapture(e.pointerId); mag(e); }
 };
-$("cv").onpointermove = e => { if (!DRAG) return; const [x, y] = pos(e); Q.roofs[DRAG[0]].quad[DRAG[1]] = [Math.max(0, Math.min(Q.w, x)), Math.max(0, Math.min(Q.h, y))]; draw(); mag(e); };
+$("cv").onpointermove = e => { if (!DRAG) return; const [x, y] = pos(e); Q.roofs[DRAG[0]].quad[DRAG[1]] = [Math.max(0, Math.min(Q.w, x)), Math.max(0, Math.min(Q.h, y))]; if (MODE === "photo") { estimate(); hints(); } draw(); mag(e); };
 $("cv").onpointerup = () => { DRAG = null; $("mag").hidden = true; };
 function mag(e) {
   const [x, y, sx, sy] = pos(e), m = $("mag"), mc = $("mcv").getContext("2d"), z = 4;
@@ -251,13 +284,71 @@ function mag(e) {
 $("rend").onclick = async () => {
   busy("贴组件、出效果图…（约 20 秒）"); $("rend").disabled = true;
   try {
-    const r = await post("/design-render", {job: JOB, quads: Q.roofs.map(x => x.quad)});
+    const r = await post("/design-render", {job: JOB, quads: MODE === "photo" ? MKQ : Q.roofs.map(x => x.quad)});
     $("rimg").src = fileUrl("render.png"); $("rdl").href = fileUrl("render.png"); $("rdl2").href = fileUrl("render_前后对比.png");
     $("rsaved").textContent = r.saved ? "✓ 已存进客户文件夹：" + r.saved.join("　") : "";
     $("r2").hidden = false; $("r2").scrollIntoView({behavior: "smooth"});
   } catch (e) { $("rmsg").innerHTML = `<span class="warn">${e.message}</span>`; }
   busy(""); $("rend").disabled = false;
 };
+
+/* ---------- 只有航拍图：框屋面 + 填尺寸（透视换算和后端 design_engine.photo_homography 同一套） */
+async function setupPhoto(r) {
+  Q = {w: r.w, h: r.h, roofs: (r.quads || []).map(q => ({quad: q, L: null, W: null, name: "", ridge: "long"}))};
+  IMG = new Image(); IMG.src = fileUrl("photo.png"); await IMG.decode();
+  const cv = $("cv"); cv.width = Q.w; cv.height = Q.h;
+  if (!Q.roofs.length) addRoof();
+  $("pstage").appendChild($("stage")); $("stage").hidden = false;
+  rows(); estimate(); hints(); draw();
+  $("s2").hidden = false; $("s3").hidden = $("r1").hidden = $("r2").hidden = true;
+  busy(""); $("s2").scrollIntoView({behavior: "smooth"});
+}
+function addRoof() {
+  const k = Q.roofs.length, cx = Q.w * (0.35 + 0.1 * (k % 3)), cy = Q.h * (0.3 + 0.1 * (k % 3)), w = Q.w * 0.15, h = Q.h * 0.08;
+  Q.roofs.push({quad: [[cx - w, cy - h], [cx + w, cy - h], [cx + w, cy + h], [cx - w, cy + h]], L: null, W: null, name: "", ridge: "long"});
+}
+$("addRoof").onclick = () => { addRoof(); rows(); estimate(); hints(); draw(); };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+function rows() {
+  $("ptb").innerHTML = Q.roofs.map((r, i) => `<tr><td><b>${String.fromCharCode(65 + i)}</b></td>
+    <td><input type="text" data-k="name" data-i="${i}" value="${esc(r.name)}" placeholder="例如 WORK SHOP"></td>
+    <td><input type="text" class="n" data-k="L" data-i="${i}" value="${r.L || ""}"></td>
+    <td><input type="text" class="n" data-k="W" data-i="${i}" value="${r.W || ""}"></td>
+    <td><select data-k="ridge" data-i="${i}">${[["long", "沿长边"], ["short", "沿短边"], ["flat", "平屋面"]].map(([v, t]) => `<option value="${v}" ${r.ridge === v ? "selected" : ""}>${t}</option>`).join("")}</select></td>
+    <td><button data-prot="${i}">转 90°</button> <button data-pdel="${i}">删</button></td></tr>`).join("");
+  document.querySelectorAll("#ptb [data-k]").forEach(el => el[el.tagName === "SELECT" ? "onchange" : "oninput"] = () => {
+    const r = Q.roofs[+el.dataset.i], k = el.dataset.k;
+    if (k === "L" || k === "W") { const v = parseFloat(el.value); r[k] = v > 0 ? v : null; estimate(); hints(); draw(); } else r[k] = el.value;
+  });
+  document.querySelectorAll("[data-prot]").forEach(b => b.onclick = () => { const r = Q.roofs[+b.dataset.prot]; r.quad.push(r.quad.shift()); [r.L, r.W] = [r.W, r.L]; rows(); estimate(); hints(); draw(); });
+  document.querySelectorAll("[data-pdel]").forEach(b => b.onclick = () => { Q.roofs.splice(+b.dataset.pdel, 1); rows(); estimate(); hints(); draw(); });
+}
+function hints() {
+  document.querySelectorAll("#ptb input.n").forEach(el => { const r = Q.roofs[+el.dataset.i], e = el.dataset.k === "L" ? r.eL : r.eW; el.placeholder = e ? "≈ " + fmt(e, 1) : "?"; });
+}
+function homog(s, d) {   // 四点 -> 四点的单应矩阵（8 元方程组，高斯消元）
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) { const [x, y] = s[i], [u, v] = d[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u); A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v); }
+  for (let c = 0; c < 8; c++) {
+    let p = c; for (let r = c + 1; r < 8; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    [A[c], A[p]] = [A[p], A[c]]; [b[c], b[p]] = [b[p], b[c]];
+    for (let r = 0; r < 8; r++) if (r !== c) { const f = A[r][c] / A[c][c]; for (let k = c; k < 8; k++) A[r][k] -= f * A[c][k]; b[r] -= f * b[c]; }
+  }
+  return [...b.map((v, i) => v / A[i][i]), 1];
+}
+const hap = (h, [x, y]) => { const w = h[6] * x + h[7] * y + 1; return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w]; };
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const edges = q => [(dist(q[0], q[1]) + dist(q[2], q[3])) / 2, (dist(q[1], q[2]) + dist(q[3], q[0])) / 2];
+function estimate() {
+  const R = Q.roofs; R.forEach(r => { r.eL = r.eW = null; });
+  let ref = R.find(r => r.L && r.W), L, W;
+  if (ref) { L = ref.L; W = ref.W; }
+  else { ref = R.find(r => r.L || r.W); if (!ref) return; const [pl, pw] = edges(ref.quad); if (ref.L) { L = ref.L; W = ref.L * pw / pl; } else { W = ref.W; L = ref.W * pl / pw; } }
+  const q = ref.quad, h = homog([q[3], q[2], q[1], q[0]], [[0, 0], [L, 0], [L, W], [0, W]]);
+  R.forEach(r => { const w = r.quad.map(p => hap(h, p)); [r.eL, r.eW] = edges(w); });
+  ref.eL = L; ref.eW = W;
+}
 
 /* ---------- 选了客户：抬头显示客户名 */
 if (CARD) fetch("/card?p=" + encodeURIComponent(CARD)).then(r => r.json()).then(c => { const n = ((c.customer || {}).name || {}).v; if (n) $("who").textContent = "· " + n; }).catch(() => {});

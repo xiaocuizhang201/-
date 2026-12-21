@@ -1,7 +1,9 @@
 """仪表盘「设计图纸」「效果图」的后端：server.py 只转发，逻辑都在这里和 design_engine.py。
 
 /design-parse   拖入 CAD + 航拍图 -> 建筑清单（自动勾好建议装的屋面）+ 总图预览
+                只拖航拍图 -> mode=photo：返回初始绿框，前端框屋面、填尺寸
 /design-make    勾好的屋面 -> 排布 + A3 图纸 PDF；选了客户就存进 <客户>\\05-方案 并写回项目卡
+                photo 模式：带 roofs（绿框 + 长宽），按透视量出其余屋面，底图用校正后的航拍图
 /design-quads   效果图第一步：在航拍图上自动找屋面，给出绿框
 /design-render  绿框确认后 -> 效果图 + 前后对比
 /design-file    读本次任务里的图片 / PDF
@@ -40,7 +42,7 @@ def _v(card, g, k):
 def parse(req, card_path=None):
     files = req.get("files") or []
     if not files:
-        raise ValueError("请把 CAD（DWG/DXF）拖进来，航拍图可以一起拖")
+        raise ValueError("请把 CAD（DWG/DXF）或航拍图拖进来")
     jid, d = de.new_job()
     cad = photo = None
     for f in files:
@@ -58,17 +60,25 @@ def parse(req, card_path=None):
             from PIL import Image
             im = Image.open(p).convert("RGB")
             photo = os.path.join(d, "photo.png"); im.save(photo)
+    card = _card(card_path)
+    ll = re.findall(r"-?\d+\.\d+", str(_v(card, "customer", "lat_lon") or ""))
+    hint = (float(ll[0]), float(ll[1])) if len(ll) >= 2 else None
     if not cad:
-        raise ValueError("没收到 CAD 文件（.dwg 或 .dxf）")
+        if not photo:
+            raise ValueError("没收到 CAD（.dwg / .dxf）或航拍图（.jpg / .png）")
+        from PIL import Image
+        w, h = Image.open(photo).size
+        _save(d, "geo.pkl", {"mode": "photo", "polys": [], "texts": [], "bldgs": [], "north": 90.0, "cad_name": "",
+                             "photo": photo, "lat": hint[0] if hint else None, "lon": hint[1] if hint else None})
+        return {"job": jid, "mode": "photo", "photo": True, "w": w, "h": h, "quads": de.guess_roofs(photo),
+                "lat": hint[0] if hint else None, "lon": hint[1] if hint else None, "latlon_how": "项目卡坐标" if hint else "",
+                "client": _v(card, "customer", "name") or "", "address": _v(card, "customer", "address") or ""}
     dxf = de.to_dxf(cad)
     polys, texts = de.read_geometry(dxf)
     bl = de.buildings(polys, texts)
     if not bl:
         raise ValueError("CAD 里没找到建筑轮廓（闭合的建筑外框线）。请确认是总平面图。")
     north = de.north_angle(polys, texts)
-    card = _card(card_path)
-    ll = re.findall(r"-?\d+\.\d+", str(_v(card, "customer", "lat_lon") or ""))
-    hint = (float(ll[0]), float(ll[1])) if len(ll) >= 2 else None
     addr = str(_v(card, "customer", "address") or "") + " " + " ".join(s for L, s, x, y in texts if len(s) < 60)
     g = de.georef(bl[0]["cx"], bl[0]["cy"], hint, addr)
     lat, lon, how = (g[0], g[1], g[3]) if g else (hint[0], hint[1], "项目卡坐标") if hint else (None, None, "")
@@ -84,7 +94,12 @@ def parse(req, card_path=None):
 def make(req, card_path=None):
     d = de.job_dir(req.get("job"))
     G = _load(d, "geo.pkl")
-    picks = [p for p in req.get("picks") or [] if p.get("on", True)]
+    photo_mode = G.get("mode") == "photo"
+    if photo_mode:
+        G = _photo_roofs(d, G, req)
+        picks = [{"id": b["id"], "ridge": b["ridge"]} for b in G["bldgs"]]
+    else:
+        picks = [p for p in req.get("picks") or [] if p.get("on", True)]
     if not picks:
         raise ValueError("至少勾一个屋面")
     res = de.design(G["bldgs"], picks)
@@ -97,21 +112,52 @@ def make(req, card_path=None):
     lon = float(lon) if lon not in (None, "") else None
     info = {"client": i.get("client") or "", "address": i.get("address") or "", "drawn_by": i.get("drawn_by") or "",
             "drawing_no": i.get("drawing_no") or "", "date": time.strftime("%d/%m/%Y"), "lat": lat, "lon": lon,
-            "cad_name": G["cad_name"], "north": G["north"]}
+            "cad_name": G["cad_name"], "north": G["north"], "src": "photo" if photo_mode else "cad"}
     pdf = os.path.join(d, "layout.pdf")
-    de.draw_sheet(pdf, G["polys"], G["bldgs"], res, info, G.get("photo"))
+    de.draw_sheet(pdf, G["polys"], G["bldgs"], res, info, G.get("photo"), G.get("base") if photo_mode else None)
     de.pdf_to_png(pdf, os.path.join(d, "layout.png"), 110)
     _save(d, "design.pkl", {"res": res, "info": info})
     payload = de.pvsim_payload(G["bldgs"], res, lat, lon, G["north"])
     saved = None
     if card_path:
         saved = _to_client(card_path, pdf, f"初步排布图-{res['kwp']:.0f}kWp", ".pdf")
-        _writeback(card_path, res, saved)
-    return {"ok": True, "kwp": res["kwp"], "n_modules": res["n_modules"], "strings": res["strings"], "kwac": res["kwac"],
+        _writeback(card_path, res, saved, "航拍图量的尺寸" if photo_mode else "CAD")
+    by = {b["id"]: b for b in G["bldgs"]}
+    return {"ok": True, "mode": G.get("mode", "cad"), "quads": [by[r["id"]]["quad"] for r in res["roofs"]] if photo_mode else None, "kwp": res["kwp"], "n_modules": res["n_modules"], "strings": res["strings"], "kwac": res["kwac"],
             "dcac": res["dcac"], "inverters": res["inverters"],
             "roofs": [{"tag": r["tag"], "name": r["name"], "L": r["L"], "W": r["W"], "n": len(r["mods"]), "kwp": r["kwp"],
                        "inv": [f"{x[0]}（{x[2]} 串）" for x in r["inv"]]} for r in res["roofs"]],
             "pvsim": payload, "saved": saved, "png": os.path.exists(os.path.join(d, "layout.png"))}
+
+
+def _num(x):
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return None
+    return x if 3 <= x <= 1000 else None
+
+
+def _photo_roofs(d, G, req):
+    """photo 模式：前端框好的屋面 + 尺寸 -> 透视校正 -> 建筑清单 + 正射底图，存回 geo.pkl。"""
+    rin = []
+    for r in req.get("roofs") or []:
+        q = r.get("quad") or []
+        if len(q) != 4:
+            continue
+        rin.append({"quad": [[float(p[0]), float(p[1])] for p in q], "L": _num(r.get("L")), "W": _num(r.get("W")),
+                    "name": str(r.get("name") or ""), "ridge": r.get("ridge")})
+    if not rin:
+        raise ValueError("至少在航拍图上框一个屋面")
+    H, ref_i, rL, rW = de.photo_homography(rin)
+    bl = de.photo_buildings(rin, H, ref_i, rL, rW)
+    if any(not 4 <= b["W"] <= b["L"] <= 1000 for b in bl):
+        raise ValueError("算出来的屋面尺寸不对（" + "、".join(f"{chr(65 + i)} {b['L']:.0f}×{b['W']:.0f} m" for i, b in enumerate(bl))
+                         + "）。检查绿框四个角是否对准屋角、填的长宽是否对应粗线那条边。")
+    G = dict(G, bldgs=bl, north=de.photo_north(H, bl[ref_i]["quad"], (req.get("info") or {}).get("up", "N")),
+             base=de.ortho_base(G["photo"], H, bl, os.path.join(d, "ortho.jpg")), H=H.tolist(), cad_name="AERIAL PHOTO")
+    _save(d, "geo.pkl", G)
+    return G
 
 
 def quads(req):
@@ -122,7 +168,11 @@ def quads(req):
     D = _load(d, "design.pkl")
     from PIL import Image
     w, h = Image.open(G["photo"]).size
-    q = de.guess_quads(G["photo"], D["res"]["roofs"])
+    if G.get("mode") == "photo":   # 第 2 步已经框好了
+        by = {b["id"]: b for b in G["bldgs"]}
+        q = [by[r["id"]]["quad"] for r in D["res"]["roofs"]]
+    else:
+        q = de.guess_quads(G["photo"], D["res"]["roofs"])
     return {"w": w, "h": h, "roofs": [{"tag": r["tag"], "name": r["name"], "L": r["L"], "W": r["W"], "quad": qq}
                                       for r, qq in zip(D["res"]["roofs"], q)]}
 
@@ -170,11 +220,11 @@ def _to_client(card_path, src, stem, ext):
     return dst
 
 
-def _writeback(card_path, res, pdf):
+def _writeback(card_path, res, pdf, src="CAD"):
     """只写 design 快照 + site.roof_kwp_max（屋面可装）；plan.pv_kwp 留给发电模拟写回。旧值留 *_prev。"""
     c = json.load(open(card_path, encoding="utf-8"))
     today = time.strftime("%Y-%m-%d")
-    note = f"设计图纸 {today}｜{res['n_modules']} 块 {de.MODULE['name']}｜" + "、".join(f"{r['name']} {r['L']:.1f}×{r['W']:.1f} m" for r in res["roofs"])
+    note = f"设计图纸 {today}（{src}）｜{res['n_modules']} 块 {de.MODULE['name']}｜" + "、".join(f"{r['name']} {r['L']:.1f}×{r['W']:.1f} m" for r in res["roofs"])
     site = c.setdefault("site", {})
     old = site.get("roof_kwp_max")
     if isinstance(old, dict) and old.get("v") not in (None, "") and old.get("src") not in ("design", "tbc", "assume", "calc"):
