@@ -1249,14 +1249,14 @@ def _mesh_modules(mesh, text):
     allp = np.float64([p for c in by for tris in by[c] for t in tris for p in t])
     sz = np.median([np.ptp(np.float64([p for t in tris for p in t]), 0).max() for tris in by[dark][:500]])
     x0, y0 = allp.min(0) - sz; x1, y1 = allp.max(0) + sz
-    s = min(8.0 / max(sz, 1e-3), math.sqrt(6e7 / max((x1 - x0) * (y1 - y0), 1e-6)))
+    s = min(6.0 / max(sz, 1e-3), math.sqrt(2.5e7 / max((x1 - x0) * (y1 - y0), 1e-6)))
     W, H = int((x1 - x0) * s) + 2, int((y1 - y0) * s) + 2
     mask = np.zeros((H, W), np.uint8)
     for c in by:
         tri = np.int32([[((x - x0) * s, (y - y0) * s) for x, y in t] for tris in by[c] for t in tris])
         cv2.fillPoly(mask, list(tri), 255)
     mask = cv2.dilate(mask, np.ones((3, 3), np.uint8))
-    n, lab = cv2.connectedComponents(mask)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(mask)
     ij = ((marks - [x0, y0]) * s).astype(int)
     li = lab[np.clip(ij[:, 1], 0, H - 1), np.clip(ij[:, 0], 0, W - 1)]
     A, mods, sizes = 2.1, [], []
@@ -1264,7 +1264,9 @@ def _mesh_modules(mesh, text):
         if L_ == 0:
             continue
         k = int((li == L_).sum())
-        ys, xs = np.nonzero(lab == L_)
+        bx, by_, bw, bh = st[L_, :4]
+        ys, xs = np.nonzero(lab[by_:by_ + bh, bx:bx + bw] == L_)
+        xs, ys = xs + bx, ys + by_
         (cx, cy), (w, h), ang = cv2.minAreaRect(np.float32(np.c_[xs, ys]))
         if w < h:
             w, h, ang = h, w, ang + 90
@@ -1394,7 +1396,7 @@ def pdf_layout(pdf_path):
     info["inverters"] = {m.group(1).upper(): int(m.group(2)) for m in re.finditer(r"(SG\d+[A-Z0-9-]*)\s*-\s*(\d+)\s*UNITS?", text, re.I)}
     m = re.search(r"PROPOSAL FOR A[\s\S]{0,400}?\.(?:\s|$)", text)
     info["project"] = " ".join(m.group(0).split()) if m else ""
-    info["kind"] = "GROUND-MOUNTED" if re.search(r"GROUND[\s-]*MOUNT|QUARRY|\bMINE\b|SOLAR\s+FARM|LSS", text, re.I) else ("ROOFTOP" if re.search(r"ROOF", text, re.I) else "")
+    info["kind"] = "GROUND-MOUNTED" if re.search(r"GROUND[\s-]*MOUNT|QUARRY|\bMINE\b|SOLAR\s+FARM|LSS", text, re.I) else ("ROOFTOP" if re.search(r"ROOF\s*TOP|ROOF\s+MOUNT|METAL\s+DECK", text, re.I) else "")
     # 底图：盖住组件最多的那张图片；图例里的组件符号（在底图外）不算
     ctr = lambda q: (sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4)
     base = None
@@ -1473,6 +1475,9 @@ def pdf_base_render(base_png, lay, out_png, info, kwp, wp):
     im = Image.open(base_png)
     x0, y0, x1, y1 = lay["base_rect"]
     base, K = _prep_photo(base_png, upscale_to=2400)
+    if max(base.size) > 2800:   # 卫星底图常常很大：缩到 2800，不然画几千块组件要一分钟
+        f = 2800 / max(base.size)
+        base = base.resize((round(base.size[0] * f), round(base.size[1] * f)), Image.LANCZOS); K *= f
     sx, sy = im.size[0] * K / (x1 - x0), im.size[1] * K / (y1 - y0)
     polys = [[((x - x0) * sx, (y - y0) * sy) for x, y in q] for q in lay["mods"]]
     return paint(base, polys, _pdf_labels(lay, polys, wp), out_png, info, kwp)
