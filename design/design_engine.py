@@ -1216,10 +1216,10 @@ def merge_fans(auto, add, dele, tol=1.2):
 
 # ------------------------------------------------------------------ 工程师出的 PDF 图纸 ----
 PDF_RE = {
-    "kwp": r"DC\s+SYSTEM\s+CAPACITY\s*([\d,]+\.?\d*)\s*kWp",
-    "modules": r"TOTAL\s+PV\s+MODULES?\s*([\d,]+)\s*PCS",
-    "strings": r"NO\.?\s+OF\s+STRINGS?\s*(\d+)",
-    "kwac": r"TOTAL\s+INVERTER\s+AC\s+CAPACITY\s*([\d,]+\.?\d*)\s*kWac",
+    "kwp": r"DC\s+SYSTEM\s+CAPACITY\s*(?:\([^)]*\)\s*)?([\d,]+\.?\d*\s*[kM])Wp",
+    "modules": r"TOTAL\s+PV\s+MODULES?\s*(?:\([^)]*\)\s*)?([\d,]+)\s*PCS",
+    "strings": r"NO\.?\s+OF\s+STRINGS?\s*(?:\([^)]*\)\s*)?([\d,]+)",
+    "kwac": r"TOTAL\s+INVERTER\s+AC\s+CAPACITY\s*(?:\([^)]*\)\s*)?([\d,]+\.?\d*\s*[kM])Wac",
     "dcac": r"DC\s*/?\s*AC\s+RATIO\s*([\d.]+)",
     "wp": r"(\d{3})\s*Wp\b",
     "model": r"PV\s+MODULE\s+MODEL\s*\n?\s*([^\n]+)",
@@ -1238,53 +1238,71 @@ def pdf_layout(pdf_path):
     import pymupdf as fitz
     doc = fitz.open(pdf_path)
     best = None
+    import cv2
     for pno, pg in enumerate(doc):
         cands, blues = [], []
+        area_max = pg.rect.width * pg.rect.height * 0.002
         for dr in pg.get_drawings():
             fill = dr.get("fill")
-            if _is_blue(fill):
-                r = dr["rect"]; blues.append(((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, fill))
+            blue = _is_blue(fill)
+            if blue:
+                r = dr["rect"]; blues.append(((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))
             its = dr["items"]
-            if 3 <= len(its) <= 4 and all(it[0] == "l" for it in its):   # 用 4 条线画的框（比如本工具自己出的图）
-                pts = [(it[1].x, it[1].y) for it in its] + ([(its[-1][2].x, its[-1][2].y)] if len(its) == 3 else [])
-                its = [("poly", pts)]
-            for it in its:
-                if it[0] == "poly":
-                    pts = it[1]
-                elif it[0] == "re":
-                    r = it[1]; pts = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
-                elif it[0] == "qu":
-                    q = it[1]; pts = [(q.ul.x, q.ul.y), (q.ur.x, q.ur.y), (q.lr.x, q.lr.y), (q.ll.x, q.ll.y)]
-                else:
-                    continue
-                a, b = math.dist(pts[0], pts[1]), math.dist(pts[1], pts[2])
+            shapes = []
+            if its and all(it[0] == "l" for it in its) and (3 <= len(its) <= 4 or (fill and len(its) <= 12)):
+                # 用线画的闭合框：本工具自己出的图是 4 条线；工程师 CAD 导出的是填色多边形（常带转角）
+                shapes.append([(it[1].x, it[1].y) for it in its] + [(its[-1][2].x, its[-1][2].y)])
+            else:
+                for it in its:
+                    if it[0] == "re":
+                        r = it[1]; shapes.append([(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)])
+                    elif it[0] == "qu":
+                        q = it[1]; shapes.append([(q.ul.x, q.ul.y), (q.ur.x, q.ur.y), (q.lr.x, q.lr.y), (q.ll.x, q.ll.y)])
+            for pts in shapes:
+                if len(pts) == 4:
+                    a, b = math.dist(pts[0], pts[1]), math.dist(pts[1], pts[2])
+                else:   # 多边形 → 最小外接矩形（斜着排的阵列也认）
+                    (cx, cy), (a, b), ang = cv2.minAreaRect(np.float32(pts))
+                    if a * b <= 0:
+                        continue
+                    pts = [tuple(map(float, p)) for p in cv2.boxPoints(((cx, cy), (a, b), ang))]
                 lo, hi = min(a, b), max(a, b)
-                if lo < 1.0 or hi / lo < 1.6 or hi / lo > 2.8 or a * b > pg.rect.width * pg.rect.height * 0.002:
+                if lo < 0.2 or hi / lo < 1.6 or hi / lo > 2.8 or a * b > area_max:
                     continue
-                cands.append((pts, lo, hi, _is_blue(fill)))
+                cands.append((pts, lo, hi, blue))
         if not cands:
             continue
-        # 组件 = 自己是蓝色的，或者里面有蓝色填充的小矩形；尺寸取最多的那种
-        import numpy as _np
-        bc = _np.array([(x, y) for x, y, _ in blues]) if blues else _np.zeros((0, 2))
+        # 组件 = 自己是蓝色的，或者里面有蓝色填充的小块；尺寸取最多的那种（按比例分档，小比例尺的图也行）
+        grid = {}
+        g = max(1.0, sorted(c[2] for c in cands)[len(cands) // 2])
+        for x, y in blues:
+            grid.setdefault((int(x // g), int(y // g)), []).append((x, y))
         def has_blue(pts):
-            if not len(bc):
-                return False
             xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
-            m = (bc[:, 0] > min(xs)) & (bc[:, 0] < max(xs)) & (bc[:, 1] > min(ys)) & (bc[:, 1] < max(ys))
-            return bool(m.any())
+            x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+            for i in range(int(x0 // g), int(x1 // g) + 1):
+                for j in range(int(y0 // g), int(y1 // g) + 1):
+                    for x, y in grid.get((i, j), ()):
+                        if x0 < x < x1 and y0 < y < y1:
+                            return True
+            return False
         mods = [c for c in cands if c[3] or has_blue(c[0])]
         if not mods:
             continue
-        size = Counter((round(c[1] * 2) / 2, round(c[2] * 2) / 2) for c in mods).most_common(1)[0][0]
-        keep, seen = [], []
+        bin_ = lambda v: round(math.log(v) * 20)
+        kb = Counter((bin_(c[1]), bin_(c[2])) for c in mods).most_common(1)[0][0]
+        same = [c for c in mods if (bin_(c[1]), bin_(c[2])) == kb]
+        size = (sorted(c[1] for c in same)[len(same) // 2], sorted(c[2] for c in same)[len(same) // 2])
+        keep, seen = [], {}
+        d = size[0] * 0.3
         for pts, lo, hi, _ in mods:
             if abs(lo - size[0]) > size[0] * 0.15 or abs(hi - size[1]) > size[1] * 0.15:
                 continue
             cx = sum(p[0] for p in pts) / 4; cy = sum(p[1] for p in pts) / 4
-            if any(abs(cx - x) < size[0] * 0.3 and abs(cy - y) < size[0] * 0.3 for x, y in seen):
+            k = (int(cx // d), int(cy // d))
+            if any(abs(cx - x) < d and abs(cy - y) < d for i in (-1, 0, 1) for j in (-1, 0, 1) for x, y in seen.get((k[0] + i, k[1] + j), ())):
                 continue
-            seen.append((cx, cy)); keep.append([[round(x, 2), round(y, 2)] for x, y in pts])
+            seen.setdefault(k, []).append((cx, cy)); keep.append([[round(x, 2), round(y, 2)] for x, y in pts])
         if not best or len(keep) > len(best[1]):
             best = (pno, keep, size)
     if not best:
@@ -1300,7 +1318,8 @@ def pdf_layout(pdf_path):
     for k in ("kwp", "kwac", "dcac"):
         if k in info:
             try:
-                info[k] = float(info[k].replace(",", ""))
+                v = info[k].replace(",", "").strip()
+                info[k] = float(v.rstrip("kKmM").strip()) * (1000 if v[-1:] in "mM" else 1)
             except ValueError:
                 info.pop(k)
     for k in ("modules", "strings", "wp"):
