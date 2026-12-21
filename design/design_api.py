@@ -121,7 +121,7 @@ def _pdf_render(d, G, req, card_path):
     lay, i = G["lay"], G["lay"]["info"]
     wp = i.get("wp") or de.MODULE["wp"]
     n = len(lay["mods"])
-    kwp = i.get("kwp") or round(n * wp / 1000, 2)   # 以图纸表里写的为准；和数出来的不一致时前端已提醒
+    kwp = round(n * wp / 1000, 2)   # 效果图和图上画的组件一致；和表里写的对不上时前端已提醒
     model = i.get("model") or ""
     info = {"client": req.get("client") or "", "address": req.get("address") or "", "inverters": i.get("inverters") or {},
             "n_modules": n, "module_txt": re.sub(r"\s+-\s+", " ", model).strip() or None}

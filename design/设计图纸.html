@@ -349,7 +349,7 @@ async function takePdf(pdf, pho) {
       .map(([a, b]) => `<div><span>${a}</span><b style="font-size:16px">${esc(b)}</b></div>`).join("");
     const bad = r.checks.filter(c => c.ok === false).length;
     $("dchk").innerHTML = r.checks.map(c => `<div class="${c.ok === false ? "warn" : c.ok ? "ok" : "hint"}">${c.ok === false ? "⚠" : c.ok ? "✓" : "·"} ${esc(c.t)}</div>`).join("")
-      + (bad ? '<div class="warn" style="margin-top:4px"><b>有对不上的地方，先问工程师再发给客户。</b>效果图按图上画的组件出，底部写的容量按表里的。</div>' : "");
+      + (bad ? `<div class="warn" style="margin-top:4px"><b>有对不上的地方，先问工程师改图再发给客户。</b>效果图按图上实际画的 ${fmt(r.n_counted)} 块（${fmt(r.n_counted * (i.wp || 0) / 1000, 2)} kWp）出。</div>` : "");
     $("dpage").src = fileUrl("page.png");
     $("drBase").hidden = !r.base; $("drPhoto").hidden = $("drRot").hidden = !r.photo;
     if (r.photo) {

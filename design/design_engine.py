@@ -1309,15 +1309,21 @@ def pdf_layout(pdf_path):
     info["inverters"] = {m.group(1).upper(): int(m.group(2)) for m in re.finditer(r"(SG\d+[A-Z0-9-]*)\s*-\s*(\d+)\s*UNITS?", text, re.I)}
     m = re.search(r"PROPOSAL FOR A[\s\S]{0,400}?\.(?:\s|$)", text)
     info["project"] = " ".join(m.group(0).split()) if m else ""
-    # 底图：和组件范围重叠最多的那张图片
-    xs = [p[0] for q in mods for p in q]; ys = [p[1] for q in mods for p in q]
-    bbox = (min(xs), min(ys), max(xs), max(ys))
+    # 底图：盖住组件最多的那张图片；图例里的组件符号（在底图外）不算
+    ctr = lambda q: (sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4)
     base = None
     for im in pg.get_images(full=True):
         for r in pg.get_image_rects(im[0]):
-            ov = max(0, min(r.x1, bbox[2]) - max(r.x0, bbox[0])) * max(0, min(r.y1, bbox[3]) - max(r.y0, bbox[1]))
-            if ov > 0 and (not base or ov > base[2]):
-                base = (im[0], (r.x0, r.y0, r.x1, r.y1), ov)
+            n_in = sum(1 for q in mods if r.x0 <= ctr(q)[0] <= r.x1 and r.y0 <= ctr(q)[1] <= r.y1)
+            if n_in > len(mods) * 0.5 and (not base or n_in > base[2]):
+                base = (im[0], (r.x0, r.y0, r.x1, r.y1), n_in)
+    if base:
+        x0, y0, x1, y1 = base[1]
+        mods = [q for q in mods if x0 <= ctr(q)[0] <= x1 and y0 <= ctr(q)[1] <= y1]
+    elif len(mods) > 50:   # 没底图：去掉零星一两块（多半是图例符号）
+        mods = [mods[k] for g in pdf_clusters(mods, size) if len(g) > 2 for k in g]
+    xs = [p[0] for q in mods for p in q]; ys = [p[1] for q in mods for p in q]
+    bbox = (min(xs), min(ys), max(xs), max(ys))
     return {"page": pno, "page_size": (pg.rect.width, pg.rect.height), "mods": mods, "size": size, "bbox": bbox,
             "info": info, "base_xref": base[0] if base else None, "base_rect": base[1] if base else None}
 
@@ -1358,7 +1364,7 @@ def pdf_extract(pdf_path, lay, out_dir):
 
 
 def pdf_clusters(mods, size):
-    """组件按位置分区（隔开超过 4 块长边的算两块），给效果图贴标签用。返回 [[组件序号]]。"""
+    """组件按位置分区（隔开超过 2 块长边的算两块），给效果图贴标签用。返回 [[组件序号]]。"""
     import cv2
     pts = np.float64([[sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4] for q in mods])
     s = 2.0 / size[0]   # 1 个短边 = 2 像素
@@ -1367,7 +1373,7 @@ def pdf_clusters(mods, size):
     m = np.zeros((H, W), np.uint8)
     ij = ((pts - [x0, y0]) * s).astype(int) + 2
     m[ij[:, 1], ij[:, 0]] = 255
-    m = cv2.dilate(m, np.ones((int(4 * size[1] * s) | 1,) * 2, np.uint8))
+    m = cv2.dilate(m, np.ones((int(2.0 * size[1] * s) | 1,) * 2, np.uint8))
     n, lab = cv2.connectedComponents(m)
     groups = {}
     for k, (i, j) in enumerate(ij):
