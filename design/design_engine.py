@@ -686,7 +686,7 @@ def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None, base=None):
     LX, LY, LW, LH = 88, 236, 56, 48
     rect(LX, LY, LW, LH, lw=0.4)
     if photo and os.path.exists(photo):
-        im = Image.open(photo).convert("RGB")
+        im = Image.open(photo).convert("RGB"); im.thumbnail((1200, 1200))   # 小图就够，不然 PDF 动辄 10 MB
         iw = min(LW, LH * im.size[0] / im.size[1]); ih = iw * im.size[1] / im.size[0]
         c.drawImage(ImageReader(im), P(LX + (LW - iw) / 2), P(LY + (LH - ih) / 2), P(iw), P(ih))
     else:
@@ -1097,7 +1097,7 @@ def photo_north(H, quad, up="N"):
     return math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
 
 
-def ortho_base(photo, H, bldgs, out_jpg, margin=25.0, max_px=3500):
+def ortho_base(photo, H, bldgs, out_jpg, margin=25.0, max_px=2500):
     """按单应矩阵把航拍图校正成正射底图（米坐标），范围 = 所有屋面外扩 margin 米。返回 (路径, (x0, y0, x1, y1))。"""
     import cv2
     pts = np.float64([p for b in bldgs for p in b["pts"]])
