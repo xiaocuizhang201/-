@@ -1408,7 +1408,14 @@ def pdf_layout(pdf_path):
     if base:
         x0, y0, x1, y1 = base[1]
         mods = [q for q in mods if x0 <= ctr(q)[0] <= x1 and y0 <= ctr(q)[1] <= y1]
-    elif len(mods) > 50:   # 没底图：去掉零星一两块（多半是图例符号）
+    else:   # 没底图：图例框（LEGEND 字下面那块）里的组件符号不算
+        for rr in pg.search_for("LEGEND"):
+            lx, ly0, ly1 = rr.x0 - 15, rr.y0 - 10, rr.y0 + pg.rect.height * 0.3
+            mods = [q for q in mods if not (ctr(q)[0] > lx and ly0 < ctr(q)[1] < ly1)]
+    if not mods:
+        raise ValueError("这份 PDF 里读不出组件（只找到图例里的符号）。请要工程师的矢量 PDF 或 CAD。")
+    info["per_line"] = bool(re.search(r"(?:FOR|PER)\s+EACH\s+(?:LINE|BLOCK|PHASE|ZONE)|PER\s+(?:LINE|BLOCK)", text, re.I))
+    if not base and len(mods) > 50:   # 没底图：去掉零星一两块（多半是图例符号）
         mods = [mods[k] for g in pdf_clusters(mods, size) if len(g) > 2 for k in g]
     xs = [p[0] for q in mods for p in q]; ys = [p[1] for q in mods for p in q]
     bbox = (min(xs), min(ys), max(xs), max(ys))
@@ -1419,7 +1426,9 @@ def pdf_layout(pdf_path):
 def pdf_checks(lay):
     """图上数的组件、写的数字之间对一对。返回 [(ok, 说明)]。"""
     i, n, out = lay["info"], len(lay["mods"]), []
-    if i.get("modules"):
+    if i.get("modules") and i.get("per_line") and n != i["modules"] and n % i["modules"] == 0:
+        out.append((True, f"图上画了 {n:,} 块 = 表里每条 LINE {i['modules']:,} 块 × {n // i['modules']}（表是按一条 LINE 写的，kWp 按全图算）"))
+    elif i.get("modules"):
         out.append((i["modules"] == n, f"图上画了 {n:,} 块组件，表里写 {i['modules']:,} 块" + ("" if i["modules"] == n else f"（差 {n - i['modules']:+,} 块）")))
     else:
         out.append((None, f"图上画了 {n:,} 块组件（表里没读到 TOTAL PV MODULE）"))
