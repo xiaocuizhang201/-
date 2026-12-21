@@ -1027,7 +1027,9 @@ def paint(base, polys, labels, out_png, info, kwp):
         final.paste(lg, (W - lw - 30, H + int(bar * 0.25)), lg)
     invs = " + ".join(f"{v} x {k}" for k, v in (info.get("inverters") or {}).items())
     mod = info.get("module_txt") or f"{MODULE['brand']} {MODULE['name']}"
-    fd.text((30, H + bar * 0.14), f"PROPOSED {kwp:.2f} kWp ROOFTOP SOLAR PV SYSTEM", font=_font(True, int(bar * 0.22)), fill=(10, 30, 60))
+    cap = f"{kwp / 1000:,.2f} MWp" if kwp >= 10000 else f"{kwp:,.2f} kWp"
+    kind = info.get("kind", "ROOFTOP")
+    fd.text((30, H + bar * 0.14), f"PROPOSED {cap} {kind + ' ' if kind else ''}SOLAR PV SYSTEM", font=_font(True, int(bar * 0.22)), fill=(10, 30, 60))
     fd.text((30, H + bar * 0.47), (info.get("client") or "").upper() + (f"  |  {info['address'].upper()}" if info.get("address") else ""), font=_font(False, int(bar * 0.15)), fill=(40, 40, 40))
     fd.text((30, H + bar * 0.74), f"{info.get('n_modules', 0):,} x {mod}  |  " + (f"SUNGROW {invs}  |  " if invs else "") + "ARTIST'S IMPRESSION - FOR PROPOSAL ONLY",
             font=_font(False, int(bar * 0.11)), fill=(90, 90, 90))
@@ -1036,7 +1038,7 @@ def paint(base, polys, labels, out_png, info, kwp):
     pair.paste(before.convert("RGB"), (0, 90)); pair.paste(out.convert("RGB"), (W + 30, 90))
     pd = ImageDraw.Draw(pair)
     pd.text((20, 22), "BEFORE - EXISTING", font=_font(True, 42), fill=(10, 30, 60))
-    pd.text((W + 50, 22), f"AFTER - {kwp:.2f} kWp ROOFTOP PV", font=_font(True, 42), fill=(10, 30, 60))
+    pd.text((W + 50, 22), f"AFTER - {cap} {kind + ' ' if kind else ''}PV", font=_font(True, 42), fill=(10, 30, 60))
     pair_png = out_png[:-4] + "_前后对比.png"
     pair.save(pair_png)
     return out_png, pair_png
@@ -1232,6 +1234,63 @@ def _is_blue(c):
     return c is not None and len(c) >= 3 and c[2] > 0.35 and c[2] - c[0] > 0.2
 
 
+def _mesh_modules(mesh, text):
+    """CAD 实心填充导出的组件（一块组件 = 一个深蓝三角形 + 几个浅蓝三角形）。
+    深蓝那种每块组件正好一个 → 用它数块数；所有蓝三角形画成掩膜 → 连通块 = 一排排支架；
+    每排按块数和组件长宽比（2.1）切成一格一格。返回 (组件四角列表, (短边, 长边)) 或 None。"""
+    import cv2
+    by = {}
+    for c, tris in mesh:
+        by.setdefault(c, []).append(tris)
+    dark = min((c for c in by if len(by[c]) >= 20), key=sum, default=None)
+    if dark is None:
+        return None
+    marks = np.float64([np.mean([p for t in tris for p in t], 0) for tris in by[dark]])
+    allp = np.float64([p for c in by for tris in by[c] for t in tris for p in t])
+    sz = np.median([np.ptp(np.float64([p for t in tris for p in t]), 0).max() for tris in by[dark][:500]])
+    x0, y0 = allp.min(0) - sz; x1, y1 = allp.max(0) + sz
+    s = min(8.0 / max(sz, 1e-3), math.sqrt(6e7 / max((x1 - x0) * (y1 - y0), 1e-6)))
+    W, H = int((x1 - x0) * s) + 2, int((y1 - y0) * s) + 2
+    mask = np.zeros((H, W), np.uint8)
+    for c in by:
+        tri = np.int32([[((x - x0) * s, (y - y0) * s) for x, y in t] for tris in by[c] for t in tris])
+        cv2.fillPoly(mask, list(tri), 255)
+    mask = cv2.dilate(mask, np.ones((3, 3), np.uint8))
+    n, lab = cv2.connectedComponents(mask)
+    ij = ((marks - [x0, y0]) * s).astype(int)
+    li = lab[np.clip(ij[:, 1], 0, H - 1), np.clip(ij[:, 0], 0, W - 1)]
+    A, mods, sizes = 2.1, [], []
+    for L_ in np.unique(li):
+        if L_ == 0:
+            continue
+        k = int((li == L_).sum())
+        ys, xs = np.nonzero(lab == L_)
+        (cx, cy), (w, h), ang = cv2.minAreaRect(np.float32(np.c_[xs, ys]))
+        if w < h:
+            w, h, ang = h, w, ang + 90
+        Lm = math.sqrt(w * h * A / k)   # 组件长边（像素）
+        best_ = None
+        for along_h in (True, False):   # 组件长边沿排的短向（竖放）或长向（横放）
+            r = max(1, round(h / (Lm if along_h else Lm / A)))
+            c = math.ceil(k / r)
+            err = abs(h / r - (Lm if along_h else Lm / A)) / Lm
+            if not best_ or err < best_[0]:
+                best_ = (err, r, c, along_h)
+        _, r, c, along_h = best_
+        cw, ch = w / c, h / r
+        sizes.append(sorted((cw / s, ch / s)))
+        t = math.radians(ang); ux, uy = math.cos(t), math.sin(t); vx, vy = -uy, ux
+        for q in range(k):
+            i, j = q % c, q // c
+            u0, v0 = -w / 2 + i * cw, -h / 2 + j * ch
+            pts = [(u0, v0), (u0 + cw, v0), (u0 + cw, v0 + ch), (u0, v0 + ch)]
+            mods.append([[round((cx + u * ux + v * vx) / s + x0, 2), round((cy + u * uy + v * vy) / s + y0, 2)] for u, v in pts])
+    if not mods:
+        return None
+    sizes = np.float64(sizes)
+    return mods, (float(np.median(sizes[:, 0])), float(np.median(sizes[:, 1])))
+
+
 def pdf_layout(pdf_path):
     """从工程师 / 别人出的排布图 PDF 里读：组件（矢量小矩形，蓝色）、底图（卫星图）、SITE INFORMATION 的数字。
     组件坐标是 PDF 点（y 朝下）。读不出组件（扫描件 / 整块填色）就报错，让用户要矢量 PDF 或 CAD。"""
@@ -1240,7 +1299,7 @@ def pdf_layout(pdf_path):
     best = None
     import cv2
     for pno, pg in enumerate(doc):
-        cands, blues = [], []
+        cands, blues, mesh = [], [], []
         area_max = pg.rect.width * pg.rect.height * 0.002
         for dr in pg.get_drawings():
             fill = dr.get("fill")
@@ -1249,8 +1308,11 @@ def pdf_layout(pdf_path):
                 r = dr["rect"]; blues.append(((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))
             its = dr["items"]
             shapes = []
-            if its and all(it[0] == "l" for it in its) and (3 <= len(its) <= 4 or (fill and len(its) <= 12)):
-                # 用线画的闭合框：本工具自己出的图是 4 条线；工程师 CAD 导出的是填色多边形（常带转角）
+            if blue and len(its) in (3, 6) and all(it[0] == "l" for it in its):
+                # CAD 导出的实心填充：一块组件拆成好几个填色三角形（地面电站 / 斜着排的阵列常见）
+                mesh.append((tuple(round(x, 2) for x in fill[:3]), [[(it[1].x, it[1].y) for it in its[k:k + 3]] for k in range(0, len(its), 3)]))
+                continue
+            if its and all(it[0] == "l" for it in its) and 3 <= len(its) <= 4:   # 用 4 条线画的框（比如本工具自己出的图）
                 shapes.append([(it[1].x, it[1].y) for it in its] + [(its[-1][2].x, its[-1][2].y)])
             else:
                 for it in its:
@@ -1270,6 +1332,10 @@ def pdf_layout(pdf_path):
                 if lo < 0.2 or hi / lo < 1.6 or hi / lo > 2.8 or a * b > area_max:
                     continue
                 cands.append((pts, lo, hi, blue))
+        if len(mesh) >= 20:
+            m = _mesh_modules(mesh, pg.get_text())
+            if m and (not best or len(m[0]) > len(best[1])):
+                best = (pno, m[0], m[1])
         if not cands:
             continue
         # 组件 = 自己是蓝色的，或者里面有蓝色填充的小块；尺寸取最多的那种（按比例分档，小比例尺的图也行）
@@ -1328,6 +1394,7 @@ def pdf_layout(pdf_path):
     info["inverters"] = {m.group(1).upper(): int(m.group(2)) for m in re.finditer(r"(SG\d+[A-Z0-9-]*)\s*-\s*(\d+)\s*UNITS?", text, re.I)}
     m = re.search(r"PROPOSAL FOR A[\s\S]{0,400}?\.(?:\s|$)", text)
     info["project"] = " ".join(m.group(0).split()) if m else ""
+    info["kind"] = "GROUND-MOUNTED" if re.search(r"GROUND[\s-]*MOUNT|QUARRY|\bMINE\b|SOLAR\s+FARM|LSS", text, re.I) else ("ROOFTOP" if re.search(r"ROOF", text, re.I) else "")
     # 底图：盖住组件最多的那张图片；图例里的组件符号（在底图外）不算
     ctr = lambda q: (sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4)
     base = None

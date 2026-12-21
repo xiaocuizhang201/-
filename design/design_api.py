@@ -124,7 +124,7 @@ def _pdf_render(d, G, req, card_path):
     kwp = round(n * wp / 1000, 2)   # 效果图和图上画的组件一致；和表里写的对不上时前端已提醒
     model = i.get("model") or ""
     info = {"client": req.get("client") or "", "address": req.get("address") or "", "inverters": i.get("inverters") or {},
-            "n_modules": n, "module_txt": re.sub(r"\s+-\s+", " ", model).strip() or None}
+            "n_modules": n, "module_txt": re.sub(r"\s+-\s+", " ", model).strip() or None, "kind": i.get("kind", "")}
     out_png = os.path.join(d, "render.png")
     if req.get("use") == "photo":
         if not G.get("photo"):
