@@ -21,6 +21,7 @@ CACHE = os.path.join(HERE, "design_cache")
 MODULE = {"name": "JAM66D46-730/LB", "brand": "JA SOLAR", "w": 1.134, "l": 2.382, "wp": 730, "bifacial": True}
 GAP, EDGE, RIDGE_HALF, WALK_U, WALK_V, MAX_COLS, ROWS_PER_GROUP = 0.02, 2.0, 1.0, 1.2, 0.6, 36, 6
 STRING = 18
+FAN_R = 0.8   # 屋顶风机中心到组件边的最小距离（米）
 INVERTERS = [("SG150CX", 150, 14), ("SG125CX-P2", 125, 12), ("SG110CX", 110, 9), ("SG50CX-P2", 50, 5), ("SG40CX-P2", 40, 4)]
 EXCLUDE_NAMES = re.compile(r"TANK|罐|CANOPY|雨棚|棚|GUARD|门卫|PIPE|管架|POND|池|PUMP|泵|FLAG|旗|PARKING|车位|WASTE ?WATER|ETP|废水|"
                            r"HAZARD|危废|BOUNDARY|FENCE|GREEN|SETBACK|RESERVED|预留|N2|氮气|CHILLER|E-HOUSE|配电", re.I)
@@ -339,9 +340,11 @@ def size_inverters(strings):
     return strings, inv
 
 
-def design(bldgs, picks, opts=None):
-    """picks: [{"id":.., "ridge":"long"/"flat"}]；返回每个屋面的组件、组串、逆变器和汇总。"""
+def design(bldgs, picks, opts=None, keepouts=None):
+    """picks: [{"id":.., "ridge":"long"/"flat"}]；keepouts: {建筑 id: [(u, v) 风机中心，米，L×W 坐标]}。
+    返回每个屋面的组件、组串、逆变器和汇总。"""
     opts = opts or {}
+    keepouts = keepouts or {}
     by = {b["id"]: b for b in bldgs}
     roofs = []
     for i, pk in enumerate(picks):
@@ -349,7 +352,8 @@ def design(bldgs, picks, opts=None):
         ridge = pk.get("ridge", "long")
         swap = ridge == "short"   # 屋脊沿短边：在转置后的坐标里排，再转回来
         Lc, Wc = (b["W"], b["L"]) if swap else (b["L"], b["W"])
-        mods = layout_roof(Lc, Wc, ridge)
+        fans = [tuple(f) for f in keepouts.get(b["id"], [])]
+        mods = layout_roof(Lc, Wc, ridge, [((v, u) if swap else (u, v)) + (FAN_R,) for u, v in fans])
         n = len(mods) // STRING * STRING
         strings, inv = size_inverters(n // STRING)
         mods = trim_to_strings(mods, len(mods) - strings * STRING)
@@ -357,7 +361,7 @@ def design(bldgs, picks, opts=None):
         mods = [(v, u, l, w, s_) if swap else (u, v, w, l, s_) for u, v, s_ in mods]   # (u, v, du, dv, 坡)
         roofs.append({"tag": chr(65 + i), "id": b["id"], "name": b["name"] or f"BUILDING {b['id']}", "L": b["L"], "W": b["W"],
                       "area": b["area"], "ridge": ridge, "mods": mods, "strings": strings, "inv": inv,
-                      "kwp": round(len(mods) * MODULE["wp"] / 1000, 2)})
+                      "kwp": round(len(mods) * MODULE["wp"] / 1000, 2), "fans": fans})
     roofs = [r for r in roofs if r["mods"]]
     N = sum(len(r["mods"]) for r in roofs)
     inv_all = [x for r in roofs for x in r["inv"]]
@@ -595,6 +599,10 @@ def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None, base=None):
             m1 = ((q[1][0] + q[2][0]) / 2, (q[1][1] + q[2][1]) / 2)
             line(q[0][0], q[0][1], m1[0], m1[1], HexColor("#6FA0DA"), 0.12)
             line(m1[0], m1[1], q[3][0], q[3][1], HexColor("#6FA0DA"), 0.12)
+        for u, v in r.get("fans", []):   # 屋顶风机（照片上找到的），组件已避开
+            x, y = tp(*f(u, v))
+            c.saveState(); c.setStrokeColor(black); c.setFillColor(HexColor("#555555")); c.setLineWidth(0.25)
+            c.circle(P(x), P(y), P(max(0.45, 0.35 * SC)), stroke=1, fill=1); c.restoreState()
         # 逆变器区（假定）：屋面旁边
         poly(quad(-6.0, W_ * 0.15, -1.5, W_ * 0.15 + 8), stroke=black, fill=MAG, lw=0.3)
     # PVMSB / 并网点（假定）：最大屋面一角
@@ -725,7 +733,8 @@ def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None, base=None):
     text(X + 8, ly - 2.3, "SYMBOL", 1.3, anchor="c"); text(X + 38, ly - 2.3, "DESCRIPTION", 1.3, anchor="c")
     ly -= 3.2
     for kind, desc in [("mod", "PV MODULE"), ("roof", "ROOF LINE"), ("bnd", "ESTIMATED SOLAR BOUNDARY"), ("ridge", "ROOF RIDGE (APPROX.)"),
-                       ("inv", "INVERTER AREA (ASSUMED)"), ("msb", "PVMSB (ASSUMED)"), ("tap", "TAPPING POINT (ASSUMED)"), ("", ""), ("", "")]:
+                       ("inv", "INVERTER AREA (ASSUMED)"), ("msb", "PVMSB (ASSUMED)"), ("tap", "TAPPING POINT (ASSUMED)"),
+                       ("fan", "ROOF VENTILATOR (FROM PHOTO)") if any(r.get("fans") for r in roofs) else ("", ""), ("", "")]:
         rect(X + 1, ly - 3.4, CW - 2, 3.4, lw=0.25); line(X + 15, ly, X + 15, ly - 3.4, black, 0.25)
         cy = ly - 1.7
         if kind == "mod": rect(X + 5.5, cy - 0.9, 5, 1.8, stroke=BLUE_D, fill=BLUE, lw=0.2)
@@ -735,13 +744,18 @@ def draw_sheet(out_pdf, polys, bldgs, res, info, photo=None, base=None):
         elif kind == "inv": rect(X + 5.5, cy - 1.1, 5, 2.2, fill=MAG, lw=0.2)
         elif kind == "msb": rect(X + 5.5, cy - 1.1, 5, 2.2, fill=CYAN, lw=0.2)
         elif kind == "tap": rect(X + 5.5, cy - 1.1, 5, 2.2, fill=YEL, lw=0.2)
+        elif kind == "fan":
+            c.saveState(); c.setFillColor(HexColor("#555555")); c.setLineWidth(0.25); c.circle(P(X + 8), P(cy), P(0.9), stroke=1, fill=1); c.restoreState()
         text(X + 16, cy - 0.5, desc, 1.2)
         ly -= 3.4
     yy = ly - 1.5; hline(yy); hdr(yy, "GENERAL NOTES :")
     dims = "; ".join(f"Roof {r['tag']} {r['L']:.1f} m x {r['W']:.1f} m" for r in roofs)
+    n_fans = sum(len(r.get("fans", [])) for r in roofs)
     notes = ["This layout is a preliminary design for proposal purposes only. It is subject to revision following a detailed site survey and confirmation of the site location, lot boundaries and setbacks.",
              (f"Roof dimensions are measured from aerial photo / map ({dims}), approx. +/-1 m, to be verified on site. " if photo_src else
-              f"Roof dimensions are taken from client CAD ({dims}). ") + "Roof obstructions (vents, skylights, equipment) are not yet surveyed.",
+              f"Roof dimensions are taken from client CAD ({dims}). ") +
+             (f"{n_fans} roof ventilators identified from aerial photo are avoided ({FAN_R} m clearance from centre); skylights and other equipment are not yet surveyed."
+              if n_fans else "Roof obstructions (vents, skylights, equipment) are not yet surveyed."),
              "The inverter placement and PVMSB / tapping point location are assumed for the purpose of estimating cable lengths.",
              "Setbacks: 2 m roof edge, 1 m each side of ridge, 1.2 m walkway every 36 columns, 0.6 m maintenance path every 6 rows.",
              "Roof type, structure, material, condition and load-bearing capacity have not been verified. A structural assessment by a registered Professional Engineer (PE) may be required before installation.",
@@ -1117,3 +1131,60 @@ def ortho_base(photo, H, bldgs, out_jpg, margin=25.0, max_px=2500):
     out[den <= 0] = (242, 244, 244)
     cv2.imwrite(out_jpg, out, [cv2.IMWRITE_JPEG_QUALITY, 88])
     return out_jpg, (float(x0), float(y0), float(x1), float(y1))
+
+
+# ------------------------------------------------------------------ 屋顶风机 ----
+def roof_homography(quad, L, W, k=1.0):
+    """屋面 (u, v) 米 × k -> 照片像素。和 render 同一个约定：(0, W)=q0 后左，(L, W)=q1，(L, 0)=q2，(0, 0)=q3 前左。"""
+    import cv2
+    return cv2.getPerspectiveTransform(np.float32([(0, W * k), (L * k, W * k), (L * k, 0), (0, 0)]), np.float32(quad))
+
+
+def detect_fans(img, quad, L, W, k=20.0):
+    """在航拍图的这个屋面里找涡轮风机：把屋面校正成正视图（k 像素/米），找比周围暗、0.6–4.5 m 大小的团块。
+    img = cv2 BGR 图（已擦掉红框）。返回 [(u, v)] 米。"""
+    import cv2
+    k = min(k, 3000 / max(L, W))
+    Wp, Hp = int(L * k), int(W * k)
+    Hr = cv2.getPerspectiveTransform(np.float32([(0, 0), (Wp, 0), (Wp, Hp), (0, Hp)]), np.float32(quad))   # 正视图像素 -> 照片（行 0 = 后边）
+    roof = cv2.warpPerspective(img, Hr, (Wp, Hp), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR)
+    g = cv2.cvtColor(roof, cv2.COLOR_BGR2GRAY)
+    diff = cv2.subtract(cv2.medianBlur(g, int(3 * k) | 1), g)
+    m = (diff > 35).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(0.45 * k)),) * 2))   # 去掉瓦楞线、接缝
+    grp = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(1.0 * k)),) * 2))   # 风机本体和影子并成一个
+    n, lab, st, _ = cv2.connectedComponentsWithStats(grp)
+    out = []
+    for i in range(1, n):
+        x, y, w, h, _ = st[i]
+        sel = (lab == i) & (m > 0)
+        if sel.sum() < 0.6 * k * k or max(w, h) > 4.5 * k:
+            continue
+        ys, xs = np.nonzero(sel)
+        cx, cy = xs.mean(), ys.mean()
+        if 0.5 * k < cx < Wp - 0.5 * k and 0.5 * k < cy < Hp - 0.5 * k:
+            out.append((round(float(cx / k), 2), round(float(W - cy / k), 2)))
+    return out
+
+
+def fans_to_px(quad, L, W, uvs):
+    import cv2
+    if not uvs:
+        return []
+    return [[round(float(x), 1), round(float(y), 1)] for x, y in
+            cv2.perspectiveTransform(np.float64(uvs).reshape(-1, 1, 2), np.float64(roof_homography(quad, L, W))).reshape(-1, 2)]
+
+
+def px_to_fans(quad, L, W, pts):
+    """照片上点的位置 -> 这个屋面里的 (u, v)；不在屋面里的不要。"""
+    import cv2
+    if not pts:
+        return []
+    uv = cv2.perspectiveTransform(np.float64(pts).reshape(-1, 1, 2), np.linalg.inv(np.float64(roof_homography(quad, L, W)))).reshape(-1, 2)
+    return [(round(float(u), 2), round(float(v), 2)) for u, v in uv if 0 <= u <= L and 0 <= v <= W]
+
+
+def merge_fans(auto, add, dele, tol=1.2):
+    """自动找到的 - 用户点掉的（tol 米内） + 用户点上的。"""
+    keep = [a for a in auto if all(math.dist(a, d) > tol for d in dele)]
+    return keep + [a for a in add if all(math.dist(a, k) > 0.3 for k in keep)]

@@ -94,18 +94,41 @@ def parse(req, card_path=None):
 def make(req, card_path=None):
     d = de.job_dir(req.get("job"))
     G = _load(d, "geo.pkl")
-    photo_mode = G.get("mode") == "photo"
-    if photo_mode:
+    if G.get("mode") == "photo":
         G = _photo_roofs(d, G, req)
         picks = [{"id": b["id"], "ridge": b["ridge"]} for b in G["bldgs"]]
-    else:
+        keep, fpx = _keepouts(G["photo"], [(b["id"], b["quad"], b["L"], b["W"]) for b in G["bldgs"]], req)
+    else:   # CAD：这时还没有屋面在照片上的位置，风机在出效果图那一步找，再重排
         picks = [p for p in req.get("picks") or [] if p.get("on", True)]
+        keep, fpx = {}, None
     if not picks:
         raise ValueError("至少勾一个屋面")
-    res = de.design(G["bldgs"], picks)
+    return _build(d, G, picks, req.get("info") or {}, keep, fpx, card_path)
+
+
+def _keepouts(photo, roofs_geo, req):
+    """每个屋面：自动找风机 - 用户点掉的 + 用户点上的。roofs_geo: [(建筑 id, 绿框, L, W)]。返回 ({id: [(u, v)]}, 照片像素列表)。"""
+    import cv2
+    img = cv2.imread(photo)
+    red = de.red_mask(img)
+    if red.any():
+        img = cv2.inpaint(img, red, 4, cv2.INPAINT_TELEA)
+    add = [p for p in req.get("fans_add") or [] if len(p) == 2]
+    dele = [p for p in req.get("fans_del") or [] if len(p) == 2]
+    keep, px = {}, []
+    for bid, q, L, W in roofs_geo:
+        uv = de.merge_fans(de.detect_fans(img, q, L, W), de.px_to_fans(q, L, W, add), de.px_to_fans(q, L, W, dele))
+        keep[bid] = uv
+        px += de.fans_to_px(q, L, W, uv)
+    return keep, px
+
+
+def _build(d, G, picks, i, keep, fpx, card_path=None, replace=None):
+    """排布 + 出图 + 存客户文件夹；make 和（CAD 模式按风机重排时的）render 共用。"""
+    photo_mode = G.get("mode") == "photo"
+    res = de.design(G["bldgs"], picks, keepouts=keep)
     if not res["roofs"]:
         raise ValueError("勾的屋面太小，排不下一整串组件")
-    i = req.get("info") or {}
     lat = i.get("lat") if i.get("lat") not in (None, "") else G["lat"]
     lon = i.get("lon") if i.get("lon") not in (None, "") else G["lon"]
     lat = float(lat) if lat not in (None, "") else None
@@ -116,16 +139,20 @@ def make(req, card_path=None):
     pdf = os.path.join(d, "layout.pdf")
     de.draw_sheet(pdf, G["polys"], G["bldgs"], res, info, G.get("photo"), G.get("base") if photo_mode else None)
     de.pdf_to_png(pdf, os.path.join(d, "layout.png"), 110)
-    _save(d, "design.pkl", {"res": res, "info": info})
     payload = de.pvsim_payload(G["bldgs"], res, lat, lon, G["north"])
     saved = None
     if card_path:
+        if replace and os.path.exists(replace):   # 同一次设计重排：换掉刚才存的那份，不留两份
+            os.remove(replace)
         saved = _to_client(card_path, pdf, f"初步排布图-{res['kwp']:.0f}kWp", ".pdf")
         _writeback(card_path, res, saved, "航拍图量的尺寸" if photo_mode else "CAD")
+    _save(d, "design.pkl", {"res": res, "info": info, "picks": picks, "info_req": i, "keep": keep, "saved": saved})
     by = {b["id"]: b for b in G["bldgs"]}
-    return {"ok": True, "mode": G.get("mode", "cad"), "quads": [by[r["id"]]["quad"] for r in res["roofs"]] if photo_mode else None, "kwp": res["kwp"], "n_modules": res["n_modules"], "strings": res["strings"], "kwac": res["kwac"],
+    n_fans = sum(len(r["fans"]) for r in res["roofs"])
+    return {"ok": True, "mode": G.get("mode", "cad"), "quads": [by[r["id"]]["quad"] for r in res["roofs"]] if photo_mode else None,
+            "fans": fpx, "n_fans": n_fans, "kwp": res["kwp"], "n_modules": res["n_modules"], "strings": res["strings"], "kwac": res["kwac"],
             "dcac": res["dcac"], "inverters": res["inverters"],
-            "roofs": [{"tag": r["tag"], "name": r["name"], "L": r["L"], "W": r["W"], "n": len(r["mods"]), "kwp": r["kwp"],
+            "roofs": [{"tag": r["tag"], "name": r["name"], "L": r["L"], "W": r["W"], "n": len(r["mods"]), "kwp": r["kwp"], "fans": len(r["fans"]),
                        "inv": [f"{x[0]}（{x[2]} 串）" for x in r["inv"]]} for r in res["roofs"]],
             "pvsim": payload, "saved": saved, "png": os.path.exists(os.path.join(d, "layout.png"))}
 
@@ -185,6 +212,16 @@ def render(req, card_path=None):
     roofs = D["res"]["roofs"]
     if len(qs) != len(roofs):
         raise ValueError("绿框数量和屋面数量对不上，请刷新重来")
+    remade, fpx = None, None
+    if G.get("mode") != "photo":   # CAD：绿框定了才知道风机在屋面哪里 -> 找风机，和上次不一样就重排、重出图纸
+        qmap = {r["id"]: q for r, q in zip(roofs, qs)}
+        keep, fpx = _keepouts(G["photo"], [(r["id"], qmap[r["id"]], r["L"], r["W"]) for r in roofs], req)
+        nz = lambda k: {a: b for a, b in (k or {}).items() if b}
+        if D.get("picks") and nz(keep) != nz(D.get("keep")):
+            remade = _build(d, G, D["picks"], D.get("info_req") or {}, keep, fpx, card_path, D.get("saved"))
+            D = _load(d, "design.pkl")
+            roofs = D["res"]["roofs"]
+            qs = [qmap[r["id"]] for r in roofs]
     info = dict(D["info"]); info["inverters"] = D["res"]["inverters"]; info["n_modules"] = D["res"]["n_modules"]
     out, pair = de.render(G["photo"], roofs, qs, os.path.join(d, "render.png"), info, D["res"]["kwp"])
     saved = None
@@ -194,7 +231,7 @@ def render(req, card_path=None):
         c = json.load(open(card_path, encoding="utf-8"))
         c.setdefault("design", {})["render"] = saved[0]
         json.dump(c, open(card_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    return {"ok": True, "saved": saved}
+    return {"ok": True, "saved": saved, "fans": fpx, "remade": remade}
 
 
 def file_path(jid, name):

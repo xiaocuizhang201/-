@@ -78,6 +78,7 @@ input.n{width:76px;text-align:right}input.n::placeholder{color:#9a8a4a}
   <div id="pmode" hidden>
     <div class="hint">① 绿框对准要装的屋面（拖四个角，有放大镜），<b>粗线 = 长边</b>；没框到的点「+ 加一个屋面」，不装的点「删」。</div>
     <div class="hint" style="margin-bottom:8px">② <b>至少填一个屋面的长和宽</b>（谷歌地图右键 →「测量距离」，或业主给的尺寸）。其他屋面系统按透视自动算（表里的灰字），斜拍的照片误差大，能量就自己填。</div>
+    <div class="hint" style="margin-bottom:8px">③ 生成图纸时系统会在屋面上找<b style="color:#e02020">屋顶风机（红圈）</b>，排布自动避开。漏了的在图上点一下加上，认错的点一下去掉，再重新生成。</div>
     <div id="pstage"></div>
     <div style="margin:10px 0"><button class="btn sec" id="addRoof">+ 加一个屋面</button></div>
     <table><thead><tr><th>屋面</th><th>名称</th><th>长 (m)</th><th>宽 (m)</th><th>屋脊</th><th></th></tr></thead><tbody id="ptb"></tbody></table>
@@ -123,6 +124,7 @@ input.n{width:76px;text-align:right}input.n::placeholder{color:#9a8a4a}
   <h2><span class="n">4</span>绿框对准屋顶</h2>
   <div class="hint">系统在航拍图上找到了屋顶，用<b style="color:#22c322">绿框</b>圈出来。<b>对了就直接点「生成效果图」</b>。不对的话，用鼠标拖绿框的四个角，对到屋顶的四个角上（拖的时候有放大镜）。</div>
   <div class="hint">绿框上边那条粗线 = 屋面的长边。如果长边对反了（楼是竖着的），点屋面旁边的「转 90°」。</div>
+  <div class="hint">生成效果图时会在屋面上找<b style="color:#e02020">屋顶风机（红圈）</b>，图纸自动重排避开，第 3 步的 PDF 一起更新。</div>
   <div class="rlist" id="rl"></div>
   <div class="stage" id="stage"><canvas id="cv"></canvas><div class="mag" id="mag" hidden><canvas id="mcv" width="150" height="150"></canvas></div></div>
   <div style="margin-top:12px"><button class="btn" id="rend">生成效果图</button> <span id="rmsg" class="hint"></span></div>
@@ -141,6 +143,7 @@ const $ = id => document.getElementById(id);
 const CARD = new URLSearchParams(location.search).get("card");
 let TAB = new URLSearchParams(location.search).get("tab") === "render" ? 2 : 1;
 let JOB = null, HASPHOTO = false, B = [], PV = null, Q = null, IMG = null, MODE = "cad", MKQ = null;
+let FANS = [], FADD = [], FDEL = [];   // 屋顶风机（照片像素）：显示的 / 用户点上的 / 用户点掉的
 const busy = s => $("busy").textContent = s;
 const q = (u) => u + (CARD ? (u.includes("?") ? "&" : "?") + "p=" + encodeURIComponent(CARD) : "");
 const post = async (u, body) => { const r = await fetch(q(u), {method: "POST", body: JSON.stringify(body)}); const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.status); return j; };
@@ -171,7 +174,7 @@ async function take(fs) {
   try {
     const files = await Promise.all([cad, pho].filter(Boolean).map(f => new Promise(r => { const fr = new FileReader(); fr.onload = () => r({name: f.name, b64: fr.result.split(",")[1]}); fr.readAsDataURL(f); })));
     const r = await post("/design-parse", {files});
-    JOB = r.job; HASPHOTO = r.photo; B = r.buildings || []; MODE = r.mode || "cad"; MKQ = null;
+    JOB = r.job; HASPHOTO = r.photo; B = r.buildings || []; MODE = r.mode || "cad"; MKQ = null; FANS = []; FADD = []; FDEL = [];
     if (r.client) $("client").value = r.client;
     if (r.address) $("address").value = r.address;
     if (r.lat != null) { $("latlon").value = `${(+r.lat).toFixed(6)}, ${(+r.lon).toFixed(6)}`; $("llhow").textContent = "（" + r.latlon_how + "）"; }
@@ -199,7 +202,7 @@ async function doMake() {
   if (MODE === "photo") {
     if (!Q || !Q.roofs.length) return $("mkmsg").innerHTML = '<span class="warn">至少框一个屋面</span>';
     if (!Q.roofs.some(r => r.L || r.W)) return $("mkmsg").innerHTML = '<span class="warn">至少填一个屋面的长度（谷歌地图右键 →「测量距离」）</span>';
-    body = {job: JOB, info, roofs: Q.roofs.map(r => ({quad: r.quad, L: r.L, W: r.W, name: r.name, ridge: r.ridge}))};
+    body = {job: JOB, info, fans_add: FADD, fans_del: FDEL, roofs: Q.roofs.map(r => ({quad: r.quad, L: r.L, W: r.W, name: r.name, ridge: r.ridge}))};
   } else {
     const picks = [...document.querySelectorAll("#tb input[type=checkbox]")].filter(x => x.checked).map(x => ({id: +x.dataset.id, ridge: document.querySelector(`select[data-r="${x.dataset.id}"]`).value}));
     if (!picks.length) return $("mkmsg").innerHTML = '<span class="warn">至少勾一个屋面</span>';
@@ -208,17 +211,23 @@ async function doMake() {
   busy("排布、出图…"); $("make").disabled = true;
   try {
     const r = await post("/design-make", body);
-    PV = r.pvsim; MKQ = r.quads;
-    $("kpi").innerHTML = [["装机容量", fmt(r.kwp, 2) + " kWp"], ["组件", fmt(r.n_modules) + " 块"], ["组串", r.strings + " 串 × 18 块"], ["逆变器", Object.entries(r.inverters).map(([k, v]) => v + " 台 " + k).join(" + ")], ["交流容量", r.kwac + " kWac"], ["DC/AC", r.dcac]]
-      .map(([a, b]) => `<div><span>${a}</span><b>${b}</b></div>`).join("");
-    $("roofs").innerHTML = r.roofs.map(x => `屋面 ${x.tag}「${x.name}」${fmt(x.L, 1)} × ${fmt(x.W, 1)} m：${fmt(x.n)} 块，${fmt(x.kwp, 2)} kWp（${x.inv.join("、")}）`).join("<br>");
-    $("savedmsg").textContent = r.saved ? "✓ 已存进客户文件夹：" + r.saved + "，并写回项目卡（屋面可装 kWp）" : (CARD ? "" : "没有选客户：PDF 只在这次打开。从仪表盘选了客户再点「设计图纸」，会自动存进客户的 05-方案 文件夹。");
-    $("pdf").href = fileUrl("layout.pdf");
-    $("lpng").src = r.png ? fileUrl("layout.png") : ""; $("lpng").hidden = !r.png;
-    $("s3").hidden = false; busy(""); $("mkmsg").textContent = "";
+    MKQ = r.quads;
+    if (r.fans) { FANS = r.fans; draw(); }
+    showMake(r);
+    $("s3").hidden = false; busy("");
+    $("mkmsg").innerHTML = MODE === "photo" && r.n_fans ? `<span class="ok">找到 ${r.n_fans} 个屋顶风机（图上红圈），排布已避开。漏了 / 认错的在图上点一下，再点「生成设计图纸」。</span>` : "";
     if (TAB === 2) startRender(); else $("s3").scrollIntoView({behavior: "smooth"});
   } catch (e) { busy(""); $("mkmsg").innerHTML = `<span class="warn">${e.message}</span>`; }
   $("make").disabled = false;
+}
+function showMake(r) {
+    PV = r.pvsim;
+    $("kpi").innerHTML = [["装机容量", fmt(r.kwp, 2) + " kWp"], ["组件", fmt(r.n_modules) + " 块"], ["组串", r.strings + " 串 × 18 块"], ["逆变器", Object.entries(r.inverters).map(([k, v]) => v + " 台 " + k).join(" + ")], ["交流容量", r.kwac + " kWac"], ["DC/AC", r.dcac]].concat(r.n_fans ? [["避开屋顶风机", r.n_fans + " 个"]] : [])
+      .map(([a, b]) => `<div><span>${a}</span><b>${b}</b></div>`).join("");
+    $("roofs").innerHTML = r.roofs.map(x => `屋面 ${x.tag}「${x.name}」${fmt(x.L, 1)} × ${fmt(x.W, 1)} m：${fmt(x.n)} 块，${fmt(x.kwp, 2)} kWp（${x.inv.join("、")}）${x.fans ? `，避开风机 ${x.fans} 个` : ""}`).join("<br>");
+    $("savedmsg").textContent = r.saved ? "✓ 已存进客户文件夹：" + r.saved + "，并写回项目卡（屋面可装 kWp）" : (CARD ? "" : "没有选客户：PDF 只在这次打开。从仪表盘选了客户再点「设计图纸」，会自动存进客户的 05-方案 文件夹。");
+    $("pdf").href = fileUrl("layout.pdf");
+    $("lpng").src = r.png ? fileUrl("layout.png") : ""; $("lpng").hidden = !r.png;
 }
 $("topv").onclick = () => {
   localStorage.setItem("design-to-pvsim", JSON.stringify(PV));
@@ -232,7 +241,7 @@ async function startRender() {
   if (MODE === "photo") {   // 绿框第 2 步已经框好，图纸和效果图用同一组框
     $("r1").hidden = false; $("r2").hidden = true; $("stage").hidden = false; $("rend").hidden = false;
     $("rl").innerHTML = '<span class="hint">屋面位置就用第 2 步框好的绿框（和图纸一一对应）。直接点「生成效果图」。要改框就回第 2 步改，再重新生成图纸。</span>';
-    $("r1").querySelectorAll(".hint").forEach((h, i) => { if (i < 2) h.hidden = true; });
+    $("r1").querySelectorAll(".hint").forEach((h, i) => { if (i < 3) h.hidden = true; });
     $("pstage").appendChild($("stage")); $("r1").scrollIntoView({behavior: "smooth"}); return;
   }
   $("r1").querySelectorAll(".hint").forEach(h => h.hidden = false);
@@ -263,6 +272,7 @@ function draw() {
     c.font = `bold ${22 * s}px sans-serif`; c.fillStyle = "#fff"; c.strokeStyle = "#000"; c.lineWidth = 3 * s; c.textAlign = "center";
     c.strokeText("屋面 " + tag, cx, cy); c.fillText("屋面 " + tag, cx, cy);
   });
+  FANS.forEach(([x, y]) => { c.strokeStyle = "#ff2a2a"; c.lineWidth = 3 * s; c.fillStyle = "rgba(255,42,42,.25)"; c.beginPath(); c.arc(x, y, 11 * s, 0, 7); c.fill(); c.stroke(); });
 }
 let DRAG = null;
 const pos = e => { const cv = $("cv"), b = cv.getBoundingClientRect(), sb = $("stage").getBoundingClientRect(); return [(e.clientX - b.left) * cv.width / b.width, (e.clientY - b.top) * cv.height / b.height, e.clientX - sb.left, e.clientY - sb.top]; };
@@ -270,8 +280,18 @@ $("cv").onpointerdown = e => {
   const [x, y] = pos(e), tol = 22 * Q.w / $("cv").getBoundingClientRect().width;
   let best = null;
   Q.roofs.forEach((r, i) => r.quad.forEach((p, j) => { const d = Math.hypot(p[0] - x, p[1] - y); if (d < tol && (!best || d < best[2])) best = [i, j, d]; }));
-  if (best) { DRAG = best; $("cv").setPointerCapture(e.pointerId); mag(e); }
+  if (best) { DRAG = best; $("cv").setPointerCapture(e.pointerId); mag(e); return; }
+  // 不是拖角：点一下 = 加 / 去掉一个屋顶风机
+  const near = (L, t) => L.findIndex(p => Math.hypot(p[0] - x, p[1] - y) < t);
+  const i = near(FANS, tol);
+  if (i >= 0) { const p = FANS.splice(i, 1)[0], j = near(FADD, 3); if (j >= 0) FADD.splice(j, 1); else FDEL.push(p); }
+  else { FADD.push([x, y]); FANS.push([x, y]); }
+  fanMsg(); draw();
 };
+function fanMsg() {
+  const m = MODE === "photo" ? $("mkmsg") : $("rmsg");
+  m.innerHTML = `<span class="warn">风机改了（红圈），${MODE === "photo" ? "重新点「生成设计图纸」" : "点「生成效果图」会按新的风机重排图纸"}</span>`;
+}
 $("cv").onpointermove = e => { if (!DRAG) return; const [x, y] = pos(e); Q.roofs[DRAG[0]].quad[DRAG[1]] = [Math.max(0, Math.min(Q.w, x)), Math.max(0, Math.min(Q.h, y))]; if (MODE === "photo") { estimate(); hints(); } draw(); mag(e); };
 $("cv").onpointerup = () => { DRAG = null; $("mag").hidden = true; };
 function mag(e) {
@@ -284,9 +304,12 @@ function mag(e) {
 $("rend").onclick = async () => {
   busy("贴组件、出效果图…（约 20 秒）"); $("rend").disabled = true;
   try {
-    const r = await post("/design-render", {job: JOB, quads: MODE === "photo" ? MKQ : Q.roofs.map(x => x.quad)});
+    const r = await post("/design-render", {job: JOB, quads: MODE === "photo" ? MKQ : Q.roofs.map(x => x.quad), fans_add: FADD, fans_del: FDEL});
     $("rimg").src = fileUrl("render.png"); $("rdl").href = fileUrl("render.png"); $("rdl2").href = fileUrl("render_前后对比.png");
     $("rsaved").textContent = r.saved ? "✓ 已存进客户文件夹：" + r.saved.join("　") : "";
+    if (r.fans) { FANS = r.fans; draw(); }
+    if (r.remade) { showMake(r.remade); $("rmsg").innerHTML = `<span class="ok">按航拍图上的 ${r.remade.n_fans} 个屋顶风机（红圈）重排了图纸：现在 ${fmt(r.remade.kwp, 2)} kWp，第 3 步的 PDF 已更新。漏了 / 认错的在图上点一下，再点「生成效果图」。</span>`; }
+    else if (r.fans) $("rmsg").innerHTML = `<span class="hint">红圈 = 屋顶风机，组件已避开。漏了 / 认错的在图上点一下，再点「生成效果图」。</span>`;
     $("r2").hidden = false; $("r2").scrollIntoView({behavior: "smooth"});
   } catch (e) { $("rmsg").innerHTML = `<span class="warn">${e.message}</span>`; }
   busy(""); $("rend").disabled = false;
