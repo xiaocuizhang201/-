@@ -2,6 +2,7 @@
 
 /design-parse   拖入 CAD + 航拍图 -> 建筑清单（自动勾好建议装的屋面）+ 总图预览
                 只拖航拍图 -> mode=photo：返回初始绿框，前端框屋面、填尺寸
+                拖工程师出的 PDF 排布图（可带航拍图）-> mode=pdf：读组件和数字、核对，直接出效果图
 /design-make    勾好的屋面 -> 排布 + A3 图纸 PDF；选了客户就存进 <客户>\\05-方案 并写回项目卡
                 photo 模式：带 roofs（绿框 + 长宽），按透视量出其余屋面，底图用校正后的航拍图
 /design-quads   效果图第一步：在航拍图上自动找屋面，给出绿框
@@ -12,7 +13,7 @@ import base64, json, math, os, pickle, re, shutil, time
 
 import design_engine as de
 
-ALLOWED = (".dwg", ".dxf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+ALLOWED = (".pdf", ".dwg", ".dxf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
 
 
 def _save(d, name, obj):
@@ -44,7 +45,7 @@ def parse(req, card_path=None):
     if not files:
         raise ValueError("请把 CAD（DWG/DXF）或航拍图拖进来")
     jid, d = de.new_job()
-    cad = photo = None
+    cad = photo = pdf = None
     for f in files:
         name = os.path.basename(f.get("name") or "file")
         ext = os.path.splitext(name)[1].lower()
@@ -54,13 +55,17 @@ def parse(req, card_path=None):
         p = os.path.join(d, safe)
         with open(p, "wb") as fh:
             fh.write(base64.b64decode(f["b64"]))
-        if ext in (".dwg", ".dxf") and not cad:
+        if ext == ".pdf":
+            pdf = pdf or p
+        elif ext in (".dwg", ".dxf") and not cad:
             cad = p
         elif ext not in (".dwg", ".dxf") and not photo:
             from PIL import Image
             im = Image.open(p).convert("RGB")
             photo = os.path.join(d, "photo.png"); im.save(photo)
     card = _card(card_path)
+    if pdf:
+        return _parse_pdf(jid, d, pdf, photo, card)
     ll = re.findall(r"-?\d+\.\d+", str(_v(card, "customer", "lat_lon") or ""))
     hint = (float(ll[0]), float(ll[1])) if len(ll) >= 2 else None
     if not cad:
@@ -89,6 +94,64 @@ def parse(req, card_path=None):
     return {"job": jid, "photo": bool(photo), "lat": lat, "lon": lon, "latlon_how": how, "north_found": north != 90.0,
             "client": name, "address": _v(card, "customer", "address") or "",
             "buildings": [{k: b[k] for k in ("id", "name", "L", "W", "area", "suggest")} for b in bl[:30]]}
+
+
+def _parse_pdf(jid, d, pdf, photo, card):
+    """工程师的 PDF 排布图：读组件 + 数字、核对，存好预览和卫星底图。"""
+    lay = de.pdf_layout(pdf)
+    base = de.pdf_extract(pdf, lay, d)
+    checks = de.pdf_checks(lay)
+    i = lay["info"]
+    _save(d, "geo.pkl", {"mode": "pdf", "pdf": pdf, "pdf_name": os.path.basename(pdf), "photo": photo, "lay": lay, "base": base})
+    x0, y0, x1, y1 = lay["bbox"]
+    out = {"job": jid, "mode": "pdf", "photo": bool(photo), "base": bool(base), "info": i, "n_counted": len(lay["mods"]),
+           "checks": [{"ok": ok, "t": t} for ok, t in checks], "client": _v(card, "customer", "name") or "",
+           "address": _v(card, "customer", "address") or "",
+           # 前端实时预览用：组件在外框里的相对坐标（0–1）
+           "units": [[[round((x - x0) / (x1 - x0), 4), round((y - y0) / (y1 - y0), 4)] for x, y in q] for q in lay["mods"]],
+           "aspect": (x1 - x0) / max(y1 - y0, 1e-6)}
+    if photo:
+        from PIL import Image
+        out["w"], out["h"] = Image.open(photo).size
+        out["quad"] = de.pdf_guess_quad(base, lay, photo) if base else None
+    return out
+
+
+def _pdf_render(d, G, req, card_path):
+    lay, i = G["lay"], G["lay"]["info"]
+    wp = i.get("wp") or de.MODULE["wp"]
+    n = len(lay["mods"])
+    kwp = i.get("kwp") or round(n * wp / 1000, 2)   # 以图纸表里写的为准；和数出来的不一致时前端已提醒
+    model = i.get("model") or ""
+    info = {"client": req.get("client") or "", "address": req.get("address") or "", "inverters": i.get("inverters") or {},
+            "n_modules": n, "module_txt": re.sub(r"\s+-\s+", " ", model).strip() or None}
+    out_png = os.path.join(d, "render.png")
+    if req.get("use") == "photo":
+        if not G.get("photo"):
+            raise ValueError("这次没拖航拍图")
+        q = req.get("quad") or []
+        if len(q) != 4:
+            raise ValueError("四个点没放好")
+        out, pair = de.pdf_photo_render(G["photo"], lay, q, out_png, info, kwp, wp)
+    else:
+        if not G.get("base"):
+            raise ValueError("这份 PDF 里没有卫星底图，请把航拍图一起拖进来")
+        out, pair = de.pdf_base_render(G["base"], lay, out_png, info, kwp, wp)
+    saved = None
+    if card_path:
+        saved = [_to_client(card_path, out, f"效果图-{kwp:.0f}kWp", ".png"), _to_client(card_path, pair, f"效果图前后对比-{kwp:.0f}kWp", ".png")]
+        c = json.load(open(card_path, encoding="utf-8"))
+        today = time.strftime("%Y-%m-%d")
+        c["design"] = {"date": today, "src": "工程师 PDF " + G["pdf_name"], "kwp": kwp, "n_modules": n, "module": model,
+                       "inverters": [f"{v}× {k}" for k, v in (i.get("inverters") or {}).items()], "kwac": i.get("kwac"), "dcac": i.get("dcac"),
+                       "pdf": G["pdf"], "render": saved[0]}
+        site = c.setdefault("site", {})
+        old = site.get("roof_kwp_max")
+        if isinstance(old, dict) and old.get("v") not in (None, "") and old.get("src") not in ("design", "tbc", "assume", "calc"):
+            site["roof_kwp_max_prev"] = old
+        site["roof_kwp_max"] = {"v": kwp, "src": "design", "unit": "kWp", "note": f"工程师图纸 {G['pdf_name']}｜{n} 块（{today} 数的）"}
+        json.dump(c, open(card_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    return {"ok": True, "saved": saved, "kwp": kwp}
 
 
 def make(req, card_path=None):
@@ -207,6 +270,8 @@ def quads(req):
 def render(req, card_path=None):
     d = de.job_dir(req.get("job"))
     G = _load(d, "geo.pkl")
+    if G.get("mode") == "pdf":
+        return _pdf_render(d, G, req, card_path)
     D = _load(d, "design.pkl")
     qs = req.get("quads") or []
     roofs = D["res"]["roofs"]
@@ -236,7 +301,7 @@ def render(req, card_path=None):
 
 def file_path(jid, name):
     d = de.job_dir(jid)
-    if name not in ("site.png", "layout.png", "layout.pdf", "render.png", "render_前后对比.png", "photo.png"):
+    if name not in ("site.png", "layout.png", "layout.pdf", "render.png", "render_前后对比.png", "photo.png", "page.png", "base.png"):
         raise ValueError("文件名不对")
     p = os.path.join(d, name)
     if not os.path.exists(p):

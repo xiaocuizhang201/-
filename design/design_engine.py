@@ -948,12 +948,12 @@ def order_quad(q):
     return [[float(tl[0]), float(tl[1])], [float(tr[0]), float(tr[1])], [float(br[0]), float(br[1])], [float(bl[0]), float(bl[1])]]
 
 
-def render(photo, roofs, quads, out_png, info, kwp):
-    """quads[i]: 屋面 i 在照片上的四个角（后左、后右、前右、前左；“前”= 离镜头近的那条长边）。"""
+def _prep_photo(photo, upscale_to=1800):
+    """读航拍图：小图放大（最多 4 倍）+ 锐化，擦掉手画的红框。返回 (PIL RGBA, 放大倍数)。"""
     import cv2
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+    from PIL import Image
     img = cv2.imread(photo)
-    K = max(1, min(4, int(round(1800 / max(img.shape[:2])))))
+    K = max(1, min(4, int(round(upscale_to / max(img.shape[:2])))))
     mask = red_mask(img)
     if K > 1:
         img = cv2.resize(img, None, fx=K, fy=K, interpolation=cv2.INTER_LANCZOS4)
@@ -962,52 +962,60 @@ def render(photo, roofs, quads, out_png, info, kwp):
         img = cv2.inpaint(img, cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1), 4, cv2.INPAINT_TELEA)
     if K > 1:
         img = cv2.addWeighted(img, 1.5, cv2.GaussianBlur(img, (0, 0), 2.0), -0.5, 0)
-    base = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("RGBA")
+    return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("RGBA"), K
+
+
+def _font(bold, s):
+    from PIL import ImageFont
+    for n in (("arialbd.ttf", "DejaVuSans-Bold.ttf") if bold else ("arial.ttf", "DejaVuSans.ttf")):
+        try:
+            return ImageFont.truetype(n, s)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def paint(base, polys, labels, out_png, info, kwp):
+    """把组件（每块 4 个像素点）逐块画到底图上 + 标签 + 底部白条 + 前后对比。
+    labels: [(cx, cy, 第一行, 第二行)]；info: client, address, inverters, n_modules, module_txt（不给就用默认组件）。"""
+    from PIL import Image, ImageDraw, ImageFilter
     before = base.copy()
     W, H = base.size
     SS = 2
     ov = Image.new("RGBA", (W * SS, H * SS), (0, 0, 0, 0)); sh = Image.new("RGBA", (W * SS, H * SS), (0, 0, 0, 0))
     d, ds = ImageDraw.Draw(ov), ImageDraw.Draw(sh)
-    for rf, q in zip(roofs, quads):
-        Lr, Wr = rf["L"], rf["W"]
-        Hm = cv2.getPerspectiveTransform(np.float32([(0, Wr), (Lr, Wr), (Lr, 0), (0, 0)]), np.float32(q) * K)
-        proj = lambda pts: [(x * SS, y * SS) for x, y in cv2.perspectiveTransform(np.float32(pts).reshape(-1, 1, 2), Hm).reshape(-1, 2)]
-        for u, v, du, dv, s in rf["mods"]:
-            pts = proj([(u, v), (u + du, v), (u + du, v + dv), (u, v + dv)])
-            ds.polygon([(x + 1.5 * SS, y + 2 * SS) for x, y in pts], fill=(0, 0, 0, 90))
-            shade = 0.55 * (u / Lr) + 0.45 * (v / Wr)
-            top = int(28 + 22 * shade)
-            d.polygon(pts, fill=(top - 6, top + 4, top + 32, 255))
-            lerp = lambda a, b_, t: (a[0] + (b_[0] - a[0]) * t, a[1] + (b_[1] - a[1]) * t)
-            a0, a1, a2, a3 = (pts if dv >= du else [pts[1], pts[2], pts[3], pts[0]])   # a0->a1 短边
+    lerp = lambda a, b_, t: (a[0] + (b_[0] - a[0]) * t, a[1] + (b_[1] - a[1]) * t)
+    edge = max(1, SS if W > 1500 else 1)
+    for q in polys:
+        pts = [(float(x) * SS, float(y) * SS) for x, y in q]
+        ds.polygon([(x + 1.5 * SS, y + 2 * SS) for x, y in pts], fill=(0, 0, 0, 90))
+        cx = sum(p[0] for p in pts) / 4 / (W * SS); cy = sum(p[1] for p in pts) / 4 / (H * SS)
+        top = int(28 + 22 * (0.55 * cx + 0.45 * (1 - cy)))
+        d.polygon(pts, fill=(top - 6, top + 4, top + 32, 255))
+        a0, a1, a2, a3 = pts if math.dist(pts[0], pts[1]) <= math.dist(pts[1], pts[2]) else [pts[1], pts[2], pts[3], pts[0]]   # a0->a1 短边
+        if math.dist(a0, a3) > 6 * SS:   # 太小的就不画电池片线
             for t in (1 / 3, 2 / 3):
                 d.line([lerp(a0, a1, t), lerp(a3, a2, t)], fill=(70, 90, 130, 160), width=1)
             d.line([lerp(a0, a3, 0.5), lerp(a1, a2, 0.5)], fill=(150, 160, 180, 200), width=1)
-            d.polygon(pts, outline=(196, 202, 210, 255), width=SS)
+        d.polygon(pts, outline=(196, 202, 210, 255), width=edge)
     sh = sh.filter(ImageFilter.GaussianBlur(1.5 * SS)).resize((W, H), Image.LANCZOS)
     ov = ov.resize((W, H), Image.LANCZOS)
     out = Image.alpha_composite(Image.alpha_composite(base, sh), ov)
-
-    def font(bold, s):
-        for n in (("arialbd.ttf", "DejaVuSans-Bold.ttf") if bold else ("arial.ttf", "DejaVuSans.ttf")):
-            try:
-                return ImageFont.truetype(n, s)
-            except OSError:
-                pass
-        return ImageFont.load_default()
     dr = ImageDraw.Draw(out)
     fs = max(18, W // 60)
-    for rf, q in zip(roofs, quads):
-        cx = sum(p[0] for p in q) / 4 * K; cy = sum(p[1] for p in q) / 4 * K
-        lines = [f"ROOF {rf['tag']} - {rf['name'][:24].upper()}", f"{len(rf['mods'])} x {MODULE['wp']} Wp  |  {rf['kwp']:.2f} kWp"]
-        f1, f2 = font(True, fs), font(False, int(fs * 0.8))
-        w = max(dr.textlength(lines[0], font=f1), dr.textlength(lines[1], font=f2)) + 28
+    placed = []
+    for cx, cy, l1, l2 in labels:
+        f1, f2 = _font(True, fs), _font(False, int(fs * 0.8))
+        w = max(dr.textlength(l1, font=f1), dr.textlength(l2, font=f2)) + 28
         x = min(W - w - 10, cx + W * 0.06); y = max(10, cy - H * 0.12)
+        while any(abs(y - py) < fs * 3 and abs(x - px) < w for px, py in placed):   # 标签别叠在一起
+            y += fs * 3
+        placed.append((x, y))
         dr.line([(cx, cy), (x + w / 2, y + fs * 2.6)], fill=(255, 255, 255, 230), width=3)
         dr.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), fill=(227, 32, 27, 255), outline="white", width=2)
         dr.rounded_rectangle((x, y, x + w, y + fs * 2.7), 10, fill=(10, 30, 60, 215), outline=(255, 255, 255, 230), width=2)
-        dr.text((x + 14, y + fs * 0.25), lines[0], font=f1, fill="white")
-        dr.text((x + 14, y + fs * 1.5), lines[1], font=f2, fill=(255, 214, 90))
+        dr.text((x + 14, y + fs * 0.25), l1, font=f1, fill="white")
+        dr.text((x + 14, y + fs * 1.5), l2, font=f2, fill=(255, 214, 90))
     bar = int(W * 0.1)
     final = Image.new("RGB", (W, H + bar), "white")
     final.paste(out.convert("RGB"), (0, 0))
@@ -1017,20 +1025,36 @@ def render(photo, roofs, quads, out_png, info, kwp):
     if os.path.exists(logo):
         lg = Image.open(logo).convert("RGBA"); lw = int(W * 0.2); lg = lg.resize((lw, int(lw * lg.size[1] / lg.size[0])), Image.LANCZOS)
         final.paste(lg, (W - lw - 30, H + int(bar * 0.25)), lg)
-    invs = " + ".join(f"{v} x {k}" for k, v in info.get("inverters", {}).items())
-    fd.text((30, H + bar * 0.14), f"PROPOSED {kwp:.2f} kWp ROOFTOP SOLAR PV SYSTEM", font=font(True, int(bar * 0.22)), fill=(10, 30, 60))
-    fd.text((30, H + bar * 0.47), (info.get("client") or "").upper() + (f"  |  {info['address'].upper()}" if info.get("address") else ""), font=font(False, int(bar * 0.15)), fill=(40, 40, 40))
-    fd.text((30, H + bar * 0.74), f"{info.get('n_modules', 0):,} x {MODULE['brand']} {MODULE['name']}  |  SUNGROW {invs}  |  ARTIST'S IMPRESSION - FOR PROPOSAL ONLY",
-            font=font(False, int(bar * 0.11)), fill=(90, 90, 90))
+    invs = " + ".join(f"{v} x {k}" for k, v in (info.get("inverters") or {}).items())
+    mod = info.get("module_txt") or f"{MODULE['brand']} {MODULE['name']}"
+    fd.text((30, H + bar * 0.14), f"PROPOSED {kwp:.2f} kWp ROOFTOP SOLAR PV SYSTEM", font=_font(True, int(bar * 0.22)), fill=(10, 30, 60))
+    fd.text((30, H + bar * 0.47), (info.get("client") or "").upper() + (f"  |  {info['address'].upper()}" if info.get("address") else ""), font=_font(False, int(bar * 0.15)), fill=(40, 40, 40))
+    fd.text((30, H + bar * 0.74), f"{info.get('n_modules', 0):,} x {mod}  |  " + (f"SUNGROW {invs}  |  " if invs else "") + "ARTIST'S IMPRESSION - FOR PROPOSAL ONLY",
+            font=_font(False, int(bar * 0.11)), fill=(90, 90, 90))
     final.save(out_png)
     pair = Image.new("RGB", (W * 2 + 30, H + 90), "white")
     pair.paste(before.convert("RGB"), (0, 90)); pair.paste(out.convert("RGB"), (W + 30, 90))
     pd = ImageDraw.Draw(pair)
-    pd.text((20, 22), "BEFORE - EXISTING", font=font(True, 42), fill=(10, 30, 60))
-    pd.text((W + 50, 22), f"AFTER - {kwp:.2f} kWp ROOFTOP PV", font=font(True, 42), fill=(10, 30, 60))
+    pd.text((20, 22), "BEFORE - EXISTING", font=_font(True, 42), fill=(10, 30, 60))
+    pd.text((W + 50, 22), f"AFTER - {kwp:.2f} kWp ROOFTOP PV", font=_font(True, 42), fill=(10, 30, 60))
     pair_png = out_png[:-4] + "_前后对比.png"
     pair.save(pair_png)
     return out_png, pair_png
+
+
+def render(photo, roofs, quads, out_png, info, kwp):
+    """quads[i]: 屋面 i 在照片上的四个角（后左、后右、前右、前左；“前”= 离镜头近的那条长边）。"""
+    import cv2
+    base, K = _prep_photo(photo)
+    polys, labels = [], []
+    for rf, q in zip(roofs, quads):
+        Lr, Wr = rf["L"], rf["W"]
+        Hm = cv2.getPerspectiveTransform(np.float32([(0, Wr), (Lr, Wr), (Lr, 0), (0, 0)]), np.float32(q) * K)
+        for u, v, du, dv, s in rf["mods"]:
+            polys.append(cv2.perspectiveTransform(np.float32([(u, v), (u + du, v), (u + du, v + dv), (u, v + dv)]).reshape(-1, 1, 2), Hm).reshape(-1, 2))
+        labels.append((sum(p[0] for p in q) / 4 * K, sum(p[1] for p in q) / 4 * K,
+                       f"ROOF {rf['tag']} - {rf['name'][:24].upper()}", f"{len(rf['mods'])} x {MODULE['wp']} Wp  |  {rf['kwp']:.2f} kWp"))
+    return paint(base, polys, labels, out_png, info, kwp)
 
 
 # ------------------------------------------------------------------ 只有航拍图 ----
@@ -1188,3 +1212,221 @@ def merge_fans(auto, add, dele, tol=1.2):
     """自动找到的 - 用户点掉的（tol 米内） + 用户点上的。"""
     keep = [a for a in auto if all(math.dist(a, d) > tol for d in dele)]
     return keep + [a for a in add if all(math.dist(a, k) > 0.3 for k in keep)]
+
+
+# ------------------------------------------------------------------ 工程师出的 PDF 图纸 ----
+PDF_RE = {
+    "kwp": r"DC\s+SYSTEM\s+CAPACITY\s*([\d,]+\.?\d*)\s*kWp",
+    "modules": r"TOTAL\s+PV\s+MODULES?\s*([\d,]+)\s*PCS",
+    "strings": r"NO\.?\s+OF\s+STRINGS?\s*(\d+)",
+    "kwac": r"TOTAL\s+INVERTER\s+AC\s+CAPACITY\s*([\d,]+\.?\d*)\s*kWac",
+    "dcac": r"DC\s*/?\s*AC\s+RATIO\s*([\d.]+)",
+    "wp": r"(\d{3})\s*Wp\b",
+    "model": r"PV\s+MODULE\s+MODEL\s*\n?\s*([^\n]+)",
+    "coord": r"COORDINATE\s*\n?\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)",
+    "drawing_no": r"\b([A-Z]{2}\d{2,3}(?:-[A-Z0-9]+){2,})\b",
+}
+
+
+def _is_blue(c):
+    return c is not None and len(c) >= 3 and c[2] > 0.35 and c[2] - c[0] > 0.2
+
+
+def pdf_layout(pdf_path):
+    """从工程师 / 别人出的排布图 PDF 里读：组件（矢量小矩形，蓝色）、底图（卫星图）、SITE INFORMATION 的数字。
+    组件坐标是 PDF 点（y 朝下）。读不出组件（扫描件 / 整块填色）就报错，让用户要矢量 PDF 或 CAD。"""
+    import pymupdf as fitz
+    doc = fitz.open(pdf_path)
+    best = None
+    for pno, pg in enumerate(doc):
+        cands, blues = [], []
+        for dr in pg.get_drawings():
+            fill = dr.get("fill")
+            if _is_blue(fill):
+                r = dr["rect"]; blues.append(((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, fill))
+            its = dr["items"]
+            if 3 <= len(its) <= 4 and all(it[0] == "l" for it in its):   # 用 4 条线画的框（比如本工具自己出的图）
+                pts = [(it[1].x, it[1].y) for it in its] + ([(its[-1][2].x, its[-1][2].y)] if len(its) == 3 else [])
+                its = [("poly", pts)]
+            for it in its:
+                if it[0] == "poly":
+                    pts = it[1]
+                elif it[0] == "re":
+                    r = it[1]; pts = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
+                elif it[0] == "qu":
+                    q = it[1]; pts = [(q.ul.x, q.ul.y), (q.ur.x, q.ur.y), (q.lr.x, q.lr.y), (q.ll.x, q.ll.y)]
+                else:
+                    continue
+                a, b = math.dist(pts[0], pts[1]), math.dist(pts[1], pts[2])
+                lo, hi = min(a, b), max(a, b)
+                if lo < 1.0 or hi / lo < 1.6 or hi / lo > 2.8 or a * b > pg.rect.width * pg.rect.height * 0.002:
+                    continue
+                cands.append((pts, lo, hi, _is_blue(fill)))
+        if not cands:
+            continue
+        # 组件 = 自己是蓝色的，或者里面有蓝色填充的小矩形；尺寸取最多的那种
+        import numpy as _np
+        bc = _np.array([(x, y) for x, y, _ in blues]) if blues else _np.zeros((0, 2))
+        def has_blue(pts):
+            if not len(bc):
+                return False
+            xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+            m = (bc[:, 0] > min(xs)) & (bc[:, 0] < max(xs)) & (bc[:, 1] > min(ys)) & (bc[:, 1] < max(ys))
+            return bool(m.any())
+        mods = [c for c in cands if c[3] or has_blue(c[0])]
+        if not mods:
+            continue
+        size = Counter((round(c[1] * 2) / 2, round(c[2] * 2) / 2) for c in mods).most_common(1)[0][0]
+        keep, seen = [], []
+        for pts, lo, hi, _ in mods:
+            if abs(lo - size[0]) > size[0] * 0.15 or abs(hi - size[1]) > size[1] * 0.15:
+                continue
+            cx = sum(p[0] for p in pts) / 4; cy = sum(p[1] for p in pts) / 4
+            if any(abs(cx - x) < size[0] * 0.3 and abs(cy - y) < size[0] * 0.3 for x, y in seen):
+                continue
+            seen.append((cx, cy)); keep.append([[round(x, 2), round(y, 2)] for x, y in pts])
+        if not best or len(keep) > len(best[1]):
+            best = (pno, keep, size)
+    if not best:
+        raise ValueError("这份 PDF 里读不出组件（可能是扫描件，或组件不是一块块画的）。请要工程师的矢量 PDF 或 CAD。")
+    pno, mods, size = best
+    pg = doc[pno]
+    text = pg.get_text()
+    info = {}
+    for k, rx in PDF_RE.items():
+        m = re.search(rx, text, re.I)
+        if m:
+            info[k] = m.groups() if k == "coord" else m.group(1).strip()
+    for k in ("kwp", "kwac", "dcac"):
+        if k in info:
+            try:
+                info[k] = float(info[k].replace(",", ""))
+            except ValueError:
+                info.pop(k)
+    for k in ("modules", "strings", "wp"):
+        if k in info:
+            info[k] = int(str(info[k]).replace(",", ""))
+    info["inverters"] = {m.group(1).upper(): int(m.group(2)) for m in re.finditer(r"(SG\d+[A-Z0-9-]*)\s*-\s*(\d+)\s*UNITS?", text, re.I)}
+    m = re.search(r"PROPOSAL FOR A[\s\S]{0,400}?\.(?:\s|$)", text)
+    info["project"] = " ".join(m.group(0).split()) if m else ""
+    # 底图：和组件范围重叠最多的那张图片
+    xs = [p[0] for q in mods for p in q]; ys = [p[1] for q in mods for p in q]
+    bbox = (min(xs), min(ys), max(xs), max(ys))
+    base = None
+    for im in pg.get_images(full=True):
+        for r in pg.get_image_rects(im[0]):
+            ov = max(0, min(r.x1, bbox[2]) - max(r.x0, bbox[0])) * max(0, min(r.y1, bbox[3]) - max(r.y0, bbox[1]))
+            if ov > 0 and (not base or ov > base[2]):
+                base = (im[0], (r.x0, r.y0, r.x1, r.y1), ov)
+    return {"page": pno, "page_size": (pg.rect.width, pg.rect.height), "mods": mods, "size": size, "bbox": bbox,
+            "info": info, "base_xref": base[0] if base else None, "base_rect": base[1] if base else None}
+
+
+def pdf_checks(lay):
+    """图上数的组件、写的数字之间对一对。返回 [(ok, 说明)]。"""
+    i, n, out = lay["info"], len(lay["mods"]), []
+    if i.get("modules"):
+        out.append((i["modules"] == n, f"图上画了 {n:,} 块组件，表里写 {i['modules']:,} 块" + ("" if i["modules"] == n else f"（差 {n - i['modules']:+,} 块）")))
+    else:
+        out.append((None, f"图上画了 {n:,} 块组件（表里没读到 TOTAL PV MODULE）"))
+    if i.get("wp") and i.get("kwp"):
+        calc = (i.get("modules") or n) * i["wp"] / 1000
+        out.append((abs(calc - i["kwp"]) < 0.01 * i["kwp"], f"{i.get('modules') or n:,} 块 × {i['wp']} Wp = {calc:,.2f} kWp，表里写 {i['kwp']:,.2f} kWp"))
+    if i.get("kwp") and i.get("kwac") and i.get("dcac"):
+        r = i["kwp"] / i["kwac"]
+        out.append((abs(r - i["dcac"]) < 0.015, f"DC/AC = {i['kwp']:,.2f} ÷ {i['kwac']:,.0f} = {r:.2f}，表里写 {i['dcac']}"))
+    if i.get("inverters") and i.get("kwac"):
+        kw = sum(int(re.search(r"SG(\d+)", k).group(1)) * v for k, v in i["inverters"].items())
+        out.append((abs(kw - i["kwac"]) < 1, f"逆变器 {' + '.join(f'{v}×{k}' for k, v in i['inverters'].items())} = {kw} kWac，表里写 {i['kwac']:,.0f} kWac"))
+    return out
+
+
+def pdf_extract(pdf_path, lay, out_dir):
+    """存两张图：整页预览 page.png（看图用）和底图 base.png（卫星图，出俯视效果图用）。"""
+    import pymupdf as fitz
+    doc = fitz.open(pdf_path)
+    doc[lay["page"]].get_pixmap(dpi=110).save(os.path.join(out_dir, "page.png"))
+    if lay["base_xref"]:
+        pix = fitz.Pixmap(doc, lay["base_xref"])
+        if pix.n - pix.alpha > 3:
+            pix = fitz.Pixmap(fitz.csRGB, pix)
+        if pix.alpha:
+            pix = fitz.Pixmap(pix, 0)
+        pix.save(os.path.join(out_dir, "base.png"))
+        return os.path.join(out_dir, "base.png")
+    return None
+
+
+def pdf_clusters(mods, size):
+    """组件按位置分区（隔开超过 4 块长边的算两块），给效果图贴标签用。返回 [[组件序号]]。"""
+    import cv2
+    pts = np.float64([[sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4] for q in mods])
+    s = 2.0 / size[0]   # 1 个短边 = 2 像素
+    x0, y0 = pts.min(0)
+    W, H = int((pts[:, 0].max() - x0) * s) + 5, int((pts[:, 1].max() - y0) * s) + 5
+    m = np.zeros((H, W), np.uint8)
+    ij = ((pts - [x0, y0]) * s).astype(int) + 2
+    m[ij[:, 1], ij[:, 0]] = 255
+    m = cv2.dilate(m, np.ones((int(4 * size[1] * s) | 1,) * 2, np.uint8))
+    n, lab = cv2.connectedComponents(m)
+    groups = {}
+    for k, (i, j) in enumerate(ij):
+        groups.setdefault(lab[j, i], []).append(k)
+    return sorted(groups.values(), key=len, reverse=True)
+
+
+def pdf_base_render(base_png, lay, out_png, info, kwp, wp):
+    """直接用 PDF 里的卫星底图出俯视效果图（不用点任何东西）。"""
+    from PIL import Image
+    im = Image.open(base_png)
+    x0, y0, x1, y1 = lay["base_rect"]
+    base, K = _prep_photo(base_png, upscale_to=2400)
+    sx, sy = im.size[0] * K / (x1 - x0), im.size[1] * K / (y1 - y0)
+    polys = [[((x - x0) * sx, (y - y0) * sy) for x, y in q] for q in lay["mods"]]
+    return paint(base, polys, _pdf_labels(lay, polys, wp), out_png, info, kwp)
+
+
+def _pdf_labels(lay, polys, wp):
+    out = []
+    for g_i, g in enumerate(pdf_clusters(lay["mods"], lay["size"])[:6]):
+        cx = sum(sum(p[0] for p in polys[k]) / 4 for k in g) / len(g); cy = sum(sum(p[1] for p in polys[k]) / 4 for k in g) / len(g)
+        out.append((cx, cy, f"AREA {chr(65 + g_i)}", f"{len(g):,} x {wp} Wp  |  {len(g) * wp / 1000:,.2f} kWp"))
+    return out
+
+
+def pdf_photo_render(photo, lay, quad, out_png, info, kwp, wp):
+    """用航拍图出效果图：quad = 组件外框（PDF 上的矩形，左上、右上、右下、左下）在照片上的四个点。"""
+    import cv2
+    base, K = _prep_photo(photo)
+    x0, y0, x1, y1 = lay["bbox"]
+    Hm = cv2.getPerspectiveTransform(np.float32([(x0, y0), (x1, y0), (x1, y1), (x0, y1)]), np.float32(quad) * K)
+    polys = [cv2.perspectiveTransform(np.float32(q).reshape(-1, 1, 2), Hm).reshape(-1, 2) for q in lay["mods"]]
+    return paint(base, polys, _pdf_labels(lay, polys, wp), out_png, info, kwp)
+
+
+def pdf_guess_quad(base_png, lay, photo):
+    """有卫星底图时，试着用特征点把底图对到航拍图上，自动给出四个点；对不上就返回 None（前端放个默认框让用户拖）。"""
+    import cv2
+    try:
+        a = cv2.imread(base_png, cv2.IMREAD_GRAYSCALE); b = cv2.imread(photo, cv2.IMREAD_GRAYSCALE)
+        sift = cv2.SIFT_create(4000)
+        ka, da = sift.detectAndCompute(a, None); kb, db = sift.detectAndCompute(b, None)
+        if da is None or db is None:
+            return None
+        mt = [m for m, n in cv2.BFMatcher().knnMatch(da, db, k=2) if m.distance < 0.75 * n.distance]
+        if len(mt) < 20:
+            return None
+        Hm, inl = cv2.findHomography(np.float32([ka[m.queryIdx].pt for m in mt]), np.float32([kb[m.trainIdx].pt for m in mt]), cv2.RANSAC, 5.0)
+        if Hm is None or inl.sum() < 20:
+            return None
+        bx0, by0, bx1, by1 = lay["base_rect"]
+        sx, sy = a.shape[1] / (bx1 - bx0), a.shape[0] / (by1 - by0)
+        x0, y0, x1, y1 = lay["bbox"]
+        pts = np.float32([((x - bx0) * sx, (y - by0) * sy) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]).reshape(-1, 1, 2)
+        q = cv2.perspectiveTransform(pts, Hm).reshape(-1, 2)
+        h, w = b.shape
+        if not all(-0.2 * w < x < 1.2 * w and -0.2 * h < y < 1.2 * h for x, y in q) or cv2.contourArea(q) < 0.01 * w * h:
+            return None
+        return [[float(x), float(y)] for x, y in q]
+    except Exception:
+        return None

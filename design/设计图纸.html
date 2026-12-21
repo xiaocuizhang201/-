@@ -67,9 +67,21 @@ input.n{width:76px;text-align:right}input.n::placeholder{color:#9a8a4a}
 <!-- 第 1 步：拖文件 -->
 <div class="card" id="s1">
   <h2><span class="n">1</span>把客户的 CAD 和航拍图拖进来</h2>
-  <div class="drop" id="drop"><b>拖到这里</b>（或点这里选文件）<br><span class="hint">CAD 总平面图：.dwg 或 .dxf　｜　航拍图：.jpg / .png（出效果图要用，可以一起拖）<br>没有 CAD 也行：只拖航拍图或谷歌卫星截图，在图上框屋面、填一个尺寸就能出图</span></div>
-  <input type="file" id="file" multiple hidden accept=".dwg,.dxf,.jpg,.jpeg,.png,.webp">
+  <div class="drop" id="drop"><b>拖到这里</b>（或点这里选文件）<br><span class="hint">CAD 总平面图：.dwg 或 .dxf　｜　航拍图：.jpg / .png（出效果图要用，可以一起拖）<br>没有 CAD 也行：只拖航拍图或谷歌卫星截图，在图上框屋面、填一个尺寸就能出图<br>工程师已经出了 PDF 排布图：直接拖 PDF（可以连航拍图一起拖），系统核对数字、直接出效果图</span></div>
+  <input type="file" id="file" multiple hidden accept=".pdf,.dwg,.dxf,.jpg,.jpeg,.png,.webp">
   <div class="files" id="files"></div>
+</div>
+
+<!-- 工程师 PDF：核对 + 出效果图 -->
+<div class="card" id="d2" hidden>
+  <h2><span class="n">2</span>工程师图纸：核对数据</h2>
+  <div class="kpi" id="dkpi"></div>
+  <div id="dchk" style="margin-bottom:10px"></div>
+  <img class="prev" id="dpage" alt="图纸">
+  <h2 style="margin-top:18px"><span class="n">3</span>出效果图</h2>
+  <div id="dhow" class="hint" style="margin-bottom:8px"></div>
+  <div id="dstage"></div>
+  <div style="margin-top:12px"><button class="btn" id="drPhoto" hidden>用航拍图出效果图</button> <button class="btn sec" id="drRot" hidden>四个点转 90°</button> <button class="btn sec" id="drBase" hidden>用图纸里的卫星图出效果图</button> <span id="dmsg" class="hint"></span></div>
 </div>
 
 <!-- 第 2 步：勾屋面 -->
@@ -143,7 +155,8 @@ const $ = id => document.getElementById(id);
 const CARD = new URLSearchParams(location.search).get("card");
 let TAB = new URLSearchParams(location.search).get("tab") === "render" ? 2 : 1;
 let JOB = null, HASPHOTO = false, B = [], PV = null, Q = null, IMG = null, MODE = "cad", MKQ = null;
-let FANS = [], FADD = [], FDEL = [];   // 屋顶风机（照片像素）：显示的 / 用户点上的 / 用户点掉的
+let FANS = [], FADD = [], FDEL = [];
+let UNITS = null;   // 工程师 PDF：组件在外框里的相对坐标   // 屋顶风机（照片像素）：显示的 / 用户点上的 / 用户点掉的
 const busy = s => $("busy").textContent = s;
 const q = (u) => u + (CARD ? (u.includes("?") ? "&" : "?") + "p=" + encodeURIComponent(CARD) : "");
 const post = async (u, body) => { const r = await fetch(q(u), {method: "POST", body: JSON.stringify(body)}); const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.status); return j; };
@@ -167,13 +180,15 @@ drop.ondrop = e => { e.preventDefault(); drop.classList.remove("on"); take([...e
 $("file").onchange = e => take([...e.target.files]);
 async function take(fs) {
   if (!fs.length) return;
-  const cad = fs.find(f => /\.(dwg|dxf)$/i.test(f.name)), pho = fs.find(f => /\.(jpe?g|png|webp)$/i.test(f.name));
+  const cad = fs.find(f => /\.(dwg|dxf)$/i.test(f.name)), pho = fs.find(f => /\.(jpe?g|png|webp)$/i.test(f.name)), pdf = fs.find(f => /\.pdf$/i.test(f.name));
+  if (pdf) return takePdf(pdf, pho);
   $("files").innerHTML = `${cad ? "✓ CAD：" + cad.name : pho ? '<span class="hint">没有 CAD：在航拍图上框屋面、填尺寸出图</span>' : '<span class="warn">请拖 CAD（.dwg / .dxf）或航拍图（.jpg / .png）</span>'}　${pho ? "✓ 航拍图：" + pho.name : '<span class="hint">没有航拍图（只能出图纸，出不了效果图）</span>'}`;
   if (!cad && !pho) return;
   busy(cad ? "读取 CAD…（大图约半分钟）" : "读取航拍图…");
   try {
     const files = await Promise.all([cad, pho].filter(Boolean).map(f => new Promise(r => { const fr = new FileReader(); fr.onload = () => r({name: f.name, b64: fr.result.split(",")[1]}); fr.readAsDataURL(f); })));
     const r = await post("/design-parse", {files});
+    $("d2").hidden = true;
     JOB = r.job; HASPHOTO = r.photo; B = r.buildings || []; MODE = r.mode || "cad"; MKQ = null; FANS = []; FADD = []; FDEL = [];
     if (r.client) $("client").value = r.client;
     if (r.address) $("address").value = r.address;
@@ -258,6 +273,7 @@ async function startRender() {
   } catch (e) { busy(""); $("r1").hidden = false; $("rl").innerHTML = `<span class="warn">${e.message}</span>`; }
 }
 function draw() {
+  if (MODE === "pdf") return drawPdf();
   const cv = $("cv"), c = cv.getContext("2d"), s = Q.w / 900;
   c.drawImage(IMG, 0, 0);
   Q.roofs.forEach((r, i) => {
@@ -281,6 +297,7 @@ $("cv").onpointerdown = e => {
   let best = null;
   Q.roofs.forEach((r, i) => r.quad.forEach((p, j) => { const d = Math.hypot(p[0] - x, p[1] - y); if (d < tol && (!best || d < best[2])) best = [i, j, d]; }));
   if (best) { DRAG = best; $("cv").setPointerCapture(e.pointerId); mag(e); return; }
+  if (MODE === "pdf") return;
   // 不是拖角：点一下 = 加 / 去掉一个屋顶风机
   const near = (L, t) => L.findIndex(p => Math.hypot(p[0] - x, p[1] - y) < t);
   const i = near(FANS, tol);
@@ -314,6 +331,69 @@ $("rend").onclick = async () => {
   } catch (e) { $("rmsg").innerHTML = `<span class="warn">${e.message}</span>`; }
   busy(""); $("rend").disabled = false;
 };
+
+/* ---------- 工程师出的 PDF 排布图：核对数字 + 直接出效果图 */
+async function takePdf(pdf, pho) {
+  $("files").innerHTML = `✓ 图纸 PDF：${esc(pdf.name)}　${pho ? "✓ 航拍图：" + esc(pho.name) : '<span class="hint">没有航拍图（用图纸里的卫星图出俯视效果图）</span>'}`;
+  busy("读取 PDF 图纸…");
+  try {
+    const files = await Promise.all([pdf, pho].filter(Boolean).map(f => new Promise(r => { const fr = new FileReader(); fr.onload = () => r({name: f.name, b64: fr.result.split(",")[1]}); fr.readAsDataURL(f); })));
+    const r = await post("/design-parse", {files});
+    JOB = r.job; MODE = "pdf"; HASPHOTO = r.photo; UNITS = r.units; FANS = [];
+    if (r.client) $("client").value = r.client;
+    if (r.address) $("address").value = r.address;
+    $("s2").hidden = $("s3").hidden = $("r1").hidden = $("r2").hidden = true;
+    const i = r.info || {}, inv = Object.entries(i.inverters || {}).map(([k, v]) => v + " 台 " + k).join(" + ");
+    $("dkpi").innerHTML = [["装机容量（图上写）", i.kwp ? fmt(i.kwp, 2) + " kWp" : "没读到"], ["组件（图上写）", i.modules ? fmt(i.modules) + " 块" : "没读到"], ["组件（系统数的）", fmt(r.n_counted) + " 块"],
+      ["组件型号", i.model || "没读到"], ["组串", i.strings ? i.strings + " 串" : "—"], ["逆变器", inv || "没读到"], ["交流容量", i.kwac ? fmt(i.kwac) + " kWac" : "—"], ["DC/AC", i.dcac || "—"], ["图号", i.drawing_no || "—"]]
+      .map(([a, b]) => `<div><span>${a}</span><b style="font-size:16px">${esc(b)}</b></div>`).join("");
+    const bad = r.checks.filter(c => c.ok === false).length;
+    $("dchk").innerHTML = r.checks.map(c => `<div class="${c.ok === false ? "warn" : c.ok ? "ok" : "hint"}">${c.ok === false ? "⚠" : c.ok ? "✓" : "·"} ${esc(c.t)}</div>`).join("")
+      + (bad ? '<div class="warn" style="margin-top:4px"><b>有对不上的地方，先问工程师再发给客户。</b>效果图按图上画的组件出，底部写的容量按表里的。</div>' : "");
+    $("dpage").src = fileUrl("page.png");
+    $("drBase").hidden = !r.base; $("drPhoto").hidden = $("drRot").hidden = !r.photo;
+    if (r.photo) {
+      IMG = new Image(); IMG.src = fileUrl("photo.png"); await IMG.decode();
+      const cv = $("cv"); cv.width = r.w; cv.height = r.h;
+      let q = r.quad;
+      if (!q) { let w = r.w * 0.5, h = w / r.aspect; if (h > r.h * 0.6) { h = r.h * 0.6; w = h * r.aspect; } const cx = r.w / 2, cy = r.h / 2; q = [[cx - w / 2, cy - h / 2], [cx + w / 2, cy - h / 2], [cx + w / 2, cy + h / 2], [cx - w / 2, cy + h / 2]]; }
+      Q = {w: r.w, h: r.h, roofs: [{quad: q}]};
+      $("dstage").appendChild($("stage")); $("stage").hidden = false; draw();
+      $("dhow").innerHTML = (r.quad ? "系统已经把图纸对到航拍图上了（蓝色 = 图纸上的组件）。" : "蓝色 = 图纸上的组件。") +
+        "<b>拖四个白点，让蓝色组件正好落在屋顶上</b>（有放大镜），方向反了点「四个点转 90°」。对好了点「用航拍图出效果图」。" + (r.base ? "也可以不对，直接用图纸里的卫星图出俯视效果图。" : "");
+    } else {
+      $("stage").hidden = true;
+      $("dhow").innerHTML = r.base ? "没有航拍图：直接点「用图纸里的卫星图出效果图」（俯视）。想要更真实的斜视效果，把无人机照片或<b>谷歌地球 3D 斜视截图</b>和 PDF 一起拖进来。"
+        : '<span class="warn">这份 PDF 里没有卫星底图，请把航拍图（或谷歌地球截图）和 PDF 一起拖进来。</span>';
+    }
+    $("d2").hidden = false; busy(""); $("d2").scrollIntoView({behavior: "smooth"});
+  } catch (e) { busy(""); $("files").innerHTML += `<div class="warn">${esc(e.message)}</div>`; }
+}
+function drawPdf() {
+  const cv = $("cv"), c = cv.getContext("2d"), s = Q.w / 900, p = Q.roofs[0].quad;
+  c.drawImage(IMG, 0, 0);
+  const h = homog([[0, 0], [1, 0], [1, 1], [0, 1]], p);
+  c.fillStyle = "rgba(25,90,210,.6)";
+  c.beginPath();
+  UNITS.forEach(u => { u.forEach((pt, i) => { const [x, y] = hap(h, pt); i ? c.lineTo(x, y) : c.moveTo(x, y); }); c.closePath(); });
+  c.fill();
+  c.strokeStyle = "#22c322"; c.lineWidth = 2 * s; c.setLineDash([8 * s, 6 * s]);
+  c.beginPath(); p.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); c.closePath(); c.stroke(); c.setLineDash([]);
+  p.forEach(([x, y]) => { c.fillStyle = "#fff"; c.strokeStyle = "#22c322"; c.lineWidth = 2 * s; c.beginPath(); c.arc(x, y, 8 * s, 0, 7); c.fill(); c.stroke(); });
+}
+$("drRot").onclick = () => { const q = Q.roofs[0].quad; q.push(q.shift()); draw(); };
+async function pdfRender(use) {
+  busy("贴组件、出效果图…"); $("drPhoto").disabled = $("drBase").disabled = true;
+  try {
+    const r = await post("/design-render", {job: JOB, use, quad: use === "photo" ? Q.roofs[0].quad : null, client: $("client").value, address: $("address").value});
+    $("rimg").src = fileUrl("render.png"); $("rdl").href = fileUrl("render.png"); $("rdl2").href = fileUrl("render_前后对比.png");
+    $("rsaved").textContent = r.saved ? "✓ 已存进客户文件夹：" + r.saved.join("　") + "，并写回项目卡" : (CARD ? "" : "没有选客户：效果图只在这次打开。从仪表盘选了客户再进来，会自动存进 05-方案。");
+    $("r2").hidden = false; $("r2").scrollIntoView({behavior: "smooth"}); $("dmsg").textContent = "";
+  } catch (e) { $("dmsg").innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
+  busy(""); $("drPhoto").disabled = $("drBase").disabled = false;
+}
+$("drPhoto").onclick = () => pdfRender("photo");
+$("drBase").onclick = () => pdfRender("base");
 
 /* ---------- 只有航拍图：框屋面 + 填尺寸（透视换算和后端 design_engine.photo_homography 同一套） */
 async function setupPhoto(r) {
