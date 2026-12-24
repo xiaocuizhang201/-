@@ -1,0 +1,5 @@
+const {chromium}=require('playwright');const http=require('http'),fs=require('fs'),path=require('path');
+const srv=http.createServer((q,r)=>{const f=path.join(__dirname,decodeURIComponent(q.url.split('?')[0]));try{const b=fs.readFileSync(f);r.setHeader('content-type',f.endsWith('js')?'text/javascript':f.endsWith('html')?'text/html':'application/json');r.end(b)}catch{r.statusCode=404;r.end()}}).listen(8123);
+(async()=>{const b=await chromium.launch({args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+await Promise.all([['day',0,'-150,-265,170,-2,-8,0,35'],['night',1,'-150,-265,170,-2,-8,0,35'],['close',0,'-108,-128,34,-40,-52,2,52']].map(async([n,k,c])=>{const p=await b.newPage({viewport:{width:2400,height:1350}});p.on('console',m=>console.log(n,m.text().slice(0,200)));p.on('pageerror',e=>console.log(n,e.message));await p.goto('http://localhost:8123/page.html?n='+k+'&c='+c);await p.waitForFunction("document.title=='done'",null,{timeout:100000});await p.screenshot({path:n+'.png',timeout:100000});}));
+await b.close();srv.close()})().catch(e=>{console.log(e);process.exit(1)});

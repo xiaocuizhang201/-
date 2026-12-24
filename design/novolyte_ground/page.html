@@ -1,0 +1,69 @@
+<html><body style="margin:0;background:#000"><script type="importmap">{"imports":{"three":"./node_modules/three/build/three.module.js","three/addons/":"./node_modules/three/examples/jsm/"}}</script>
+<script type="module">
+import * as T from 'three';import {Sky} from 'three/addons/objects/Sky.js';
+const q=new URLSearchParams(location.search),night=q.get('n')=='1';const [cx,cy,cz,tx,ty,tz,fov]=q.get('c').split(',').map(Number);
+const S=await (await fetch('scene.json')).json();
+const W=innerWidth,H=innerHeight;const r=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true});r.setSize(W,H);r.shadowMap.enabled=true;r.shadowMap.type=T.PCFShadowMap;r.toneMapping=T.ACESFilmicToneMapping;r.toneMappingExposure=night?1.5:.95;document.body.append(r.domElement);
+const s=new T.Scene();const cam=new T.PerspectiveCamera(fov,W/H,1,6000);cam.position.set(cx,cz,-cy);cam.lookAt(tx,tz,-ty);
+s.background=new T.Color(night?0x0a1428:0xbfd8ec);s.fog=new T.Fog(night?0x0a1428:0xc9dcea,500,1700);
+s.add(new T.HemisphereLight(night?0x33507f:0xdcebff,night?0x0b0f18:0x8a8468,night?2.6:1.5));
+const sun=new T.DirectionalLight(night?0x8fa8d8:0xfff1d8,night?1.1:3.1);sun.position.set(170,230,90);sun.castShadow=true;sun.shadow.mapSize.set(8192,8192);Object.assign(sun.shadow.camera,{left:-230,right:230,top:230,bottom:-230,near:10,far:700});sun.shadow.bias=-.0004;s.add(sun);
+let seed=7;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+function noise(c1,c2,n,rep){const c=document.createElement('canvas');c.width=c.height=512;const g=c.getContext('2d');g.fillStyle=c1;g.fillRect(0,0,512,512);for(let i=0;i<n;i++){g.globalAlpha=.05+rnd()*.12;g.fillStyle=c2[i%c2.length];const a=rnd()*14+1;g.beginPath();g.arc(rnd()*512,rnd()*512,a,0,7);g.fill()}const t=new T.CanvasTexture(c);t.wrapS=t.wrapT=T.RepeatWrapping;t.repeat.set(rep,rep);t.colorSpace=T.SRGBColorSpace;t.anisotropy=8;return t}
+const M=(c,o={})=>new T.MeshStandardMaterial({color:c,roughness:.85,...o});
+const grass=noise('#6f8a4a',['#5d7a3c','#849b58','#4f6b34','#93a368'],2600,1);
+const conc=noise('#b9b4a8',['#a9a498','#c8c3b7','#9c978b'],1800,1);
+const G=(p,y,m,cast)=>{const sh=new T.Shape(p.map(a=>new T.Vector2(a[0],a[1])));const g=new T.ShapeGeometry(sh);g.rotateX(-Math.PI/2);const uv=g.attributes.uv;for(let i=0;i<uv.count;i++)uv.setXY(i,uv.getX(i)/45,uv.getY(i)/45);const k=new T.Mesh(g,m);k.position.y=y;k.receiveShadow=true;s.add(k);return k};
+G([[-2500,-2500],[2500,-2500],[2500,2500],[-2500,2500]],-.6,new T.MeshStandardMaterial({map:grass,color:0xb3ab92,roughness:1}));
+const road=M(0x5c5f62);G([[-95,-150],[1500,-150],[1500,-134],[-60,-134]],-.45,road);G([[-95,-150],[-60,-134],[-520,-760],[-545,-745]],-.46,road);G([[-4,-150],[6,-150],[6,-125],[-4,-125]],-.05,road);G([[72,-150],[84,-150],[84,-120],[72,-120]],-.05,road);
+G(S.site,0,new T.MeshStandardMaterial({map:conc,roughness:.95}));
+const gm=new T.MeshStandardMaterial({map:grass,roughness:1});
+S.plots.forEach(p=>G(p,.12,gm));
+G([[-96,58],[-89,56],[-72,58],[-10,58],[-10,94],[-12,96]],.09,gm);G([[-96,58],[-91,-113],[-88,-103],[-91.6,37]],.09,gm);G([[-91,-113],[-55,-140.5],[-33,-126.8],[-28,-124],[-70,-124],[-80,-114]],.09,gm);G([[-33,-126.8],[-6,-126.8],[-6,-120],[-28,-120]],.09,gm);
+const B=(x0,y0,x1,y1,h,m,z=0)=>{const k=new T.Mesh(new T.BoxGeometry(x1-x0,h,y1-y0),m);k.position.set((x0+x1)/2,z+h/2,-(y0+y1)/2);k.castShadow=k.receiveShadow=true;s.add(k);return k};
+function rib(c1,c2){const c=document.createElement('canvas');c.width=64;c.height=64;const g=c.getContext('2d');g.fillStyle=c1;g.fillRect(0,0,64,64);g.fillStyle=c2;g.fillRect(0,0,64,7);const t=new T.CanvasTexture(c);t.wrapS=t.wrapT=T.RepeatWrapping;t.colorSpace=T.SRGBColorSpace;t.anisotropy=8;return t}
+const wall=M(0x3d4349),roofT=rib('#cfd4d6','#aab1b5');
+function gable(x0,y0,x1,y1,h,rise){B(x0,y0,x1,y1,h,wall);const w=x1-x0,L=y1-y0,sl=Math.hypot(L/2,rise);const t=roofT.clone();t.needsUpdate=true;t.rotation=Math.PI/2;t.repeat.set(1,w/1.2);const m=new T.MeshStandardMaterial({map:t,roughness:.55,metalness:.2});for(const d of[-1,1]){const k=new T.Mesh(new T.BoxGeometry(w+.8,.25,sl+.4),m);k.position.set((x0+x1)/2,h+rise/2+.1,-((y0+y1)/2+d*L/4));k.rotation.x=-d*Math.atan2(rise,L/2)*1;k.castShadow=k.receiveShadow=true;s.add(k)}}
+gable(9.5,-93.8,69.6,-31,12.5,2.2);
+B(9.5,-104,69.6,-93.8,15.3,wall);B(10.2,-103.3,68.9,-94.4,.3,M(0xc3c1ba),15.1);
+const gl=M(night?0xffe2a6:0x6f93a6,{roughness:.15,metalness:.5,emissive:night?0xffc870:0,emissiveIntensity:night?.55:0});
+for(let i=0;i<11;i++){const x=17+i*4.15;B(x,-104.25,x+3.3,-103.9,12.4,gl,1.4)}for(let i=0;i<12;i++)B(16+i*4.15,-104.7,16.5+i*4.15,-103.9,14,M(0xe8e8e6),.3);
+B(34.5,-115,46,-104,.7,M(0xdcdcd8),5);for(const x of[35.3,45.2])B(x-.5,-114.6,x+.5,-113.6,5,M(0xdcdcd8));
+for(let i=0;i<4;i++)B(12+i*15,-31,22+i*15,-25.8,.3,M(0xc6cbd0),5);
+gable(9.5,59.8,70,78.1,6.6,1.3);
+B(-67.6,-122.3,-40,-114.7,5,M(0xd8d6cf));B(-40,-118.7,-28.8,-114.7,5,M(0xd8d6cf));B(58.5,-122,70,-117,3.7,M(0x4a4f55));B(4.3,-100.5,8.8,-84,3.5,M(0xcfd3d6));B(4.3,-82.5,8.2,-72.3,3,M(0xaab4ba));
+B(17.2,91.5,31.2,99.5,6,M(0xc9ccca));B(39.5,91.5,64,98.6,5.3,M(0xc9ccca));B(39.5,100.2,63.9,108.8,4,M(0x9db4be));B(68.2,91.2,77.2,118.2,3,M(0xa7aaa6));B(5,89.5,15.5,94.5,4,M(0xb9bfc2));
+// 罐区
+B(16.2,14.5,64.4,44.5,.35,M(0x9d9a92));for(const a of[[16.2,14.5,64.4,14.9],[16.2,44.1,64.4,44.5],[16.2,14.5,16.6,44.5],[64,14.5,64.4,44.5]])B(...a,1.3,M(0xb5b2aa));
+S.tanks.forEach((t,i)=>{const h=t[0]>2.4?9.5:7.5;const k=new T.Mesh(new T.CylinderGeometry(t[0]*.92,t[0]*.92,h,32),M(0xe4e7e8,{roughness:.35,metalness:.45}));k.position.set(t[1],h/2+.4,-t[2]);k.castShadow=k.receiveShadow=true;s.add(k);const e=new T.Mesh(new T.ConeGeometry(t[0]*.92,.9,32),M(0xd5d9db));e.position.set(t[1],h+.85,-t[2]);e.castShadow=true;s.add(e)});
+const st=M(0x8c4a38);for(let x=17;x<64.5;x+=5.8)for(const y of[29.2,30.4]){B(x,y,x+.25,y+.25,8,st)}B(16.5,29,64.2,30.8,.3,st,8);
+B(31.2,1,54.4,11,.4,M(0xd6dadc),6);for(const x of[32,43,53.5])for(const y of[1.6,10.2])B(x,y,x+.35,y+.35,6,st);B(67,14.2,72,41.2,.8,M(0xa9b2b2));
+for(const x of[57,60.5]){const k=new T.Mesh(new T.CylinderGeometry(1.3,1.3,10,24),M(0xf2f4f5));k.position.set(x,5.4,-10);k.castShadow=true;s.add(k)}
+// 管架
+const pr=M(0xb9bfc4,{metalness:.4,roughness:.5});for(let y=-70;y<66;y+=6)for(const x of[5.2,7.6])B(x,y,x+.25,y+.25,6,pr);for(const h of[4.6,6])for(let i=0;i<4;i++)B(5.3+i*.65,-71,5.55+i*.65,66,.25,pr,h);
+// 光伏
+function pvT(nx,ny,lx,ly){const c=document.createElement('canvas');c.width=nx*lx*52;c.height=ny*ly*52;const g=c.getContext('2d');g.fillStyle='#e6ebf0';g.fillRect(0,0,c.width,c.height);const w=c.width/nx,h=c.height/ny;for(let i=0;i<nx;i++)for(let j=0;j<ny;j++){g.fillStyle='#14264d';g.fillRect(i*w+2,j*h+2,w-4,h-4);g.strokeStyle='#2f4a80';g.lineWidth=1;const n=lx>ly?12:6,m=lx>ly?6:12;for(let a=1;a<n;a++){g.beginPath();g.moveTo(i*w+a*w/n,j*h+2);g.lineTo(i*w+a*w/n,j*h+h-2);g.stroke()}for(let a=1;a<m;a++){g.beginPath();g.moveTo(i*w+2,j*h+a*h/m);g.lineTo(i*w+w-2,j*h+a*h/m);g.stroke()}}const t=new T.CanvasTexture(c);t.colorSpace=T.SRGBColorSpace;t.anisotropy=16;return t}
+const tc={};const post=M(0xaeb4b8,{metalness:.6,roughness:.4});
+for(const [z,k,x0,y0,x1,y1,nx,ny] of S.tables){const w=x1-x0,l=y1-y0;const land=w/nx>l/ny;const id=nx+'_'+ny+land;tc[id]??=pvT(nx,ny,land?2.38:1.13,land?1.13:2.38);const top=new T.MeshStandardMaterial({map:tc[id],roughness:.22,metalness:.35});const sd=M(0xcdd3d8);
+ const gr=k=='G',til=(gr?10:5)*Math.PI/180,axisY=gr||w<l; // 倾斜方向：地面朝 +x
+ const ww=axisY?w/Math.cos(til):w,ll=axisY?l:l/Math.cos(til);const m=new T.Mesh(new T.BoxGeometry(ww,.07,ll),[sd,sd,top,sd,sd,sd]);const h=gr?1.22:3.1;m.position.set((x0+x1)/2,h,-(y0+y1)/2);if(axisY)m.rotation.z=-til;else m.rotation.x=til;m.castShadow=m.receiveShadow=true;s.add(m);
+ if(gr){for(const f of[.22,.78])for(const g of[.12,.5,.88]){const hh=h+(.5-f)*w*Math.tan(til);B(x0+w*f-.06,y0+l*g-.06,x0+w*f+.06,y0+l*g+.06,hh,post)}}
+ else if(w<l){for(const g of[.1,.9])B(x1-.35,y0+l*g-.1,x1-.1,y0+l*g+.1,2.95,post)}
+ else for(const g of[.1,.9])B(x0+w*g-.1,y0+.1,x0+w*g+.1,y0+.35,2.95,post)}
+// 车
+const cc=[0xffffff,0x20242a,0x9c1f22,0xb8bdc2,0x35506f];for(const [z,k,x0,y0,x1,y1] of S.tables)if(k=='C'){const v=(y1-y0)>(x1-x0)&&x0>0;if(v)for(let y=y0+.4;y+4.4<y1;y+=5){if(rnd()<.3)continue;const m=M(cc[Math.floor(rnd()*5)],{roughness:.3,metalness:.4});B(x0+.7,y,x0+2.5,y+4.3,.8,m,.3);B(x0+.85,y+1,x0+2.35,y+3.4,.6,M(0x22282e),1.1)}else if(x1-x0>y1-y0)for(let x=x0+.4;x+1.8<x1;x+=2.5){if(rnd()<.3)continue;const m=M(cc[Math.floor(rnd()*5)],{roughness:.3,metalness:.4});B(x,y0+.3,x+1.8,y0+4.5,.8,m,.3);B(x+.15,y0+1.2,x+1.65,y0+3.4,.6,M(0x22282e),1.1)}}
+// 路灯
+const pole=M(0xd9dde0,{metalness:.5});const ctr=[[1,0],[1,0]];
+S.lights.forEach(([rr,x,y,t],i)=>{const d={R1:y>50?[0,-1]:[1,0],R2:[1,0],R3:[0,-1],R4:[0,-1],R5:[-1,0],R6:[0,-1],R7:[0,1],R8:[0,1],R9:[0,1]}[rr];
+ const k=new T.Mesh(new T.CylinderGeometry(.09,.14,8,10),pole);k.position.set(x,4,-y);k.castShadow=true;s.add(k);
+ const lx=x+d[0]*1.7,ly=y+d[1]*1.7;B(Math.min(x,lx)-.05,Math.min(y,ly)-.05,Math.max(x,lx)+.05,Math.max(y,ly)+.05,.1,pole,7.8);
+ const lamp=new T.MeshStandardMaterial({color:0xffffff,emissive:night?0xffe9b8:0x333322,emissiveIntensity:night?5:.4});B(lx-.4,ly-.4,lx+.4,ly+.4,.14,lamp,7.66);
+ if(t=='A'){const p=new T.Mesh(new T.BoxGeometry(1.1,.05,1.5),M(0x14264d,{roughness:.25}));p.position.set(x,8.45,-y);p.rotation.z=-.17;s.add(p)}
+ if(night){const g=document.createElement('canvas');g.width=g.height=128;const c=g.getContext('2d');const f=c.createRadialGradient(64,64,0,64,64,64);f.addColorStop(0,'rgba(255,224,150,.85)');f.addColorStop(.35,'rgba(255,205,120,.42)');f.addColorStop(1,'rgba(255,190,90,0)');c.fillStyle=f;c.fillRect(0,0,128,128);const tx=new T.CanvasTexture(g);const pl=new T.Mesh(new T.PlaneGeometry(d[0]?26:34,d[0]?34:26),new T.MeshBasicMaterial({map:tx,transparent:true,blending:T.AdditiveBlending,depthWrite:false,opacity:.75}));pl.rotation.x=-Math.PI/2;pl.position.set(lx+d[0]*2,.3+i*.004,-(ly+d[1]*2));s.add(pl);const sp=new T.Sprite(new T.SpriteMaterial({map:tx,blending:T.AdditiveBlending,depthWrite:false,transparent:true}));sp.scale.set(6,6,1);sp.position.set(lx,7.6,-ly);s.add(sp)}});
+// 围墙
+const F=M(0xe7e5de);for(let i=0;i<S.site.length-1;i++){const [a,b]=[S.site[i],S.site[i+1]];const L=Math.hypot(b[0]-a[0],b[1]-a[1]);if(Math.abs(a[1]+127.3)<1&&Math.abs(b[1]+127.3)<1)continue;const k=new T.Mesh(new T.BoxGeometry(L,1.9,.15),F);k.position.set((a[0]+b[0])/2,.95,-(a[1]+b[1])/2);k.rotation.y=Math.atan2(b[1]-a[1],b[0]-a[0]);k.castShadow=true;s.add(k)}
+// 树
+const tg=new T.IcosahedronGeometry(1,1),tm=[0x3f6b32,0x4c7a3a,0x35602f].map(c=>M(c,{flatShading:true}));function tree(x,y,h){for(let i=0;i<3;i++){const k=new T.Mesh(tg,tm[i]);k.scale.setScalar(h*(.3+rnd()*.12));k.position.set(x+(rnd()-.5)*h*.35,h*(.5+.18*i),-y+(rnd()-.5)*h*.35);k.castShadow=true;s.add(k)}B(x-.15,y-.15,x+.15,y+.15,h*.5,M(0x5b4632))}
+for(let i=0;i<620;i++){const a=rnd()*1300-650,b=rnd()*1150-120;if(a>-125&&a<115&&b<165+a*.45)continue;if(b<-125)continue;tree(a,b,6+rnd()*7)}
+r.render(s,cam);document.title='done';
+</script></body></html>

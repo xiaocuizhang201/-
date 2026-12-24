@@ -1,0 +1,1 @@
+const {chromium}=require('playwright');(async()=>{const b=await chromium.launch();const p=await b.newPage();await p.goto('file://'+__dirname+'/prop.html');await p.pdf({path:'/home/user/-/output/novolyte-ground/Novolyte_Ground_PV_Proposal.pdf',preferCSSPageSize:true,printBackground:true});await b.close()})()
